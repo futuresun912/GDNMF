@@ -2,7 +2,7 @@
 
 MATLAB / GNU Octave implementation of **Generalized Discriminative Deep Non-Negative Matrix Factorization Based on Latent Feature and Basis Learning**, IJCAI 2023, pp. 4486–4494.
 
-[Paper](https://ijcai.org/proceedings/2023/0499.pdf) · [DOI](https://doi.org/10.24963/ijcai.2023/499) · [Original implementation and supplement](https://github.com/Gabrielx0098/GD2NMF/tree/36c52295572d95959acab2271d5b31e1c63c833a) · [V2 evidence](experiments/V2.md) · [Results](experiments/v2_comparison.csv) · [Paired comparisons](experiments/v2_pairs.csv) · [Trials](experiments/v2_trials.csv)
+[Paper](https://ijcai.org/proceedings/2023/0499.pdf) · [DOI](https://doi.org/10.24963/ijcai.2023/499) · [Original implementation and supplement](https://github.com/Gabrielx0098/GD2NMF/tree/36c52295572d95959acab2271d5b31e1c63c833a)
 
 The MATLAB / Octave solvers optimize the two-sided square-activation objective in equations (7) and (10). **V2** adds a reusable, feature-only graph, a separate optional label-guided initialization and a decoder fitted conditionally on a shared starting embedding. These additions change the published procedure. The original random-start API and V1 experiments remain available.
 
@@ -27,20 +27,6 @@ mean(details.unlabeled,1)
 
 For many masks on the same matrix, build `cache = gdnmf_graph(X,K,o)` once. Call `start = gdnmf_warm(cache,idx,y(idx),o)` for each mask, then `[H,m] = gdnmf_refine(X,start,idx,y(idx),K,o)`. Rebuild the cache when the data, their order, rank or graph options change. The one-call interface disables both label paths when alpha is zero. The lower-level functions deliberately allow separate controls. For large datasets, `gdnmf_fit(X,idx,y(idx),K,struct('init','prototype'))` avoids the neighbor graph and spectral solve.
 
-## V2 results
-
-Each cell shows ACC / NMI / micro purity, averaged over five seeds with ten k-means++ starts per seed. V2 uses the per-matrix presets in [gdnmf_config.m](gdnmf_config.m). The paper columns are from Table 2.
-
-| Public matrix | Paper GDNMF | V2, 0% | Paper GD²NMF | V2, 10% |
-|---|---|---|---|---|
-| COIL20 | .6313 / .7481 / .6521 | .7675 / .9003 / .8212 | .7535 / .8173 / .6701 | .9856 / .9885 / .9861 |
-| ARface | .4609 / .6955 / .4753 | .7102 / .8812 / .7494 | .4828 / .7178 / .4512 | .7598 / .8924 / .7834 |
-| CMUPIE | .8225 / .9611 / .8967 | 1.0000 / 1.0000 / 1.0000 | .8585 / .9584 / .8367 | .9999 / .9998 / .9999 |
-| Yale | .4485 / .4886 / .4667 | .5772 / .5916 / .5838 | .5091 / .5530 / .5091 | .5777 / .5930 / .5846 |
-| Caltech101-20 | .4349 / .4460 / .6746 | .4809 / .5412 / .7113 | .4655 / .5215 / .6954 | .6118 / .5859 / .7483 |
-
-**Interpretation.** All 30 means exceed both the printed method values and the best printed competitors in their supervision group. These are descriptive comparisons on public matrices. Data versions, label masks, metrics and initialization can differ from the paper. The graph initialization alone clears all 30 method targets. Training improves five of these scores, ties eight and reduces seventeen. On the same unlabeled columns, supervision improves ACC on COIL20, ARface and Caltech101-20 in every paired split. The structural comparisons show mixed results. See [V2 evidence](experiments/V2.md) for full controls and timings.
-
 ## Reproduce V2
 
 Use Python with NumPy, pandas and SciPy for input preparation and aggregation. The fitting code uses MATLAB or GNU Octave without add-on toolboxes. Tests ran in GNU Octave 9.4.0. No licensed MATLAB runtime was tested.
@@ -52,7 +38,12 @@ octave-cli -qf --eval "addpath experiments; run_v2('data','paired_runs')"
 python3 experiments/v2_summary.py paired_runs --out reproduced
 ```
 
-To check the archived results without downloading data, run `python3 experiments/v2_summary.py experiments/v2_trials.csv --out reproduced`. For a short run use `python3 experiments/prepare_data.py --only Y` and `paired_v2('Y','main','data','paired_runs')` after adding the experiments folder. The summary script requires the full design.
+
+For a short run, prepare Yale with `python3 experiments/prepare_data.py --only Y` and call `paired_v2('Y','main','data','paired_runs')` after adding the experiments folder. The summary script requires the full design. It produces `v2_comparison.csv`, `v2_pairs.csv` and `v2_trials.csv` locally. Recreate summaries from those trials with `python3 experiments/v2_summary.py reproduced/v2_trials.csv --out check`.
+
+The main group uses five masks, with ten independent k-means++ starts averaged for each fit. In each run, the same random columns are excluded for the additional `free_*` scores, including the label-free controls. The CSV field `observed` gives this exclusion count. Unsupervised fits receive no labels. The other groups compare the initialization and label loss, one-sided and single-branch models, tied codes, layer depth, different class subsets and label fractions. The `plain` group uses a shared graph-free start. The tied-code control tests an equality constraint without implementing SGDNMF. All samples participate in reconstruction and clustering.
+
+For paired runtime measurements use `time_v2('data','v2_final_timing.csv',2,false)` to alternate V1 and V2 fits with a fresh graph, excluding clustering. Run `check_v2_diffusion('data','v2_diffusion.csv')` to compare the two equivalent matrix layouts for label propagation. Keep BLAS single-threaded and report the number of pairs and host load.
 
 ## Earlier solver and V1 archive
 
