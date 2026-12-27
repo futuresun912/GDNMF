@@ -4,7 +4,70 @@ MATLAB / GNU Octave implementation of **Generalized Discriminative Deep Non-Nega
 
 [Paper](https://ijcai.org/proceedings/2023/0499.pdf) · [DOI](https://doi.org/10.24963/ijcai.2023/499) · [Original implementation and supplement](https://github.com/Gabrielx0098/GD2NMF/tree/36c52295572d95959acab2271d5b31e1c63c833a)
 
-The MATLAB / Octave solvers optimize the two-sided square-activation objective in equations (7) and (10). **V3** uses a spherical dictionary and can train without a sample graph or any labels in the starting codes. **V2** uses a graph that can be cached. **V1** retains the random-start implementation. All versions accept compact supervised targets, with one observed class ID per index.
+The MATLAB / Octave solvers optimize the two-sided square-activation objective in equations (7) and (10). **V4** adds compact prototype embeddings, class-invariant supervision and transductive head predictions. **V3** uses a spherical dictionary and can train without a sample graph or any labels in the starting codes. **V2** uses a graph that can be cached. **V1** retains the random-start implementation. All versions accept compact supervised targets, with one observed class ID per index.
+
+## V4 quick start
+
+From the repository root, use a nonnegative features-by-samples matrix `X` and a known class count `K`. Pass one class ID in 1..K per observed index. The benchmark files are scaled by a single global maximum.
+
+```matlab
+addpath experiments
+test_gdnmf
+test_v2
+test_v3
+test_v4
+
+% Prepare the public data first, using the command below.
+load data/Y.mat
+K = max(y);
+rng(121001,'twister')
+p = randperm(numel(y));
+q = ceil(.1*numel(y));
+idx = p(1:q);
+o = gdnmf_v4_config(X,K,'Y');
+o.seed = 131001;
+[Hu,mu] = gdnmf_v4(X,[],[],K,o);
+plain = o;
+plain.balance = 0;
+[H,m] = gdnmf_v4(X,idx,y(idx),K,plain);
+[Ha,ma] = gdnmf_v4(X,idx,y(idx),K,o);
+[score,details] = gdnmf_evaluate(H,y,K,10,141001,idx,96);
+free = p(q+1:end);
+[pred,scores] = gdnmf_predict(m,free);
+mean(pred == y(free))
+```
+
+- **Initialization.** The generic configuration `gdnmf_v4_config(X,K)` uses cosine features and no labels in the dictionary. Benchmark presets keep the V3 feature maps. ARface and CMUPIE use a normalized prototype affinity, an eigendecomposition of size at most `o.rank`, and four alternating orthogonal rotations and nonnegative projections. Caltech uses the leading nondegenerate centered directions of the compressed banks. COIL20 uses grouped Lloyd sums to avoid dense one-hot products. Floating-point changes can affect near ties.
+- **Label handling.** With `balance=0`, the observed classes enter only the objective. Positive balance in a preset adds K separate kernel ridge channels, ordered by first observed sample index. Class numbering cannot decide which prototype is reinforced. The learned heads are returned in the original class vocabulary. The extra channels change the latent dimension. Compare architectures at the same initialization and rank. A zero alpha in the one-call solver disables both label paths.
+- **Refinement.** The objective and square activations are unchanged. When widths match, the identity factor and an elementwise square root reproduce the initial basis up to rounding. Both factors can move during fitting. A feature-only ablation can now start at the same reconstructed data. The compact solver uses equal widths by default. The original paper sweeps decreasing widths. This is a modified optimization and initialization protocol.
+- **Scoring.** Cluster the final H for Table 2 comparisons. The seventh argument of `gdnmf_evaluate` caps a double Gram matrix for k-means++ seeding in MiB. Zero (default) or an insufficient budget uses streaming products. Fitting needs no such matrix. `details.unlabeled` rematches clusters on the complement. `gdnmf_predict` instead reads the learned label heads with no assignment or access to scoring labels. It uses the unlabeled columns of the original transductive fit. Tied or zero maxima return 0 and count as incorrect. The scores are uncalibrated.
+- **Repeated fits.** Reuse `d = gdnmf_anchors(X,K,o)` when the order, features, embedding, precision and dictionary options stay fixed. Then call `H0 = gdnmf_codes(d,idx,y(idx),o)` and `[H,m] = gdnmf_refine(X,H0,idx,y(idx),K,o)`. These lower-level functions deliberately separate the two sources of supervision. To disable the kernel ridge path set `balance=0` before computing the codes.
+
+## Reproduce V4
+
+Use GNU Octave 9.4 or MATLAB and Python with NumPy, SciPy and pandas. The tests have been exercised on Octave. Licensed MATLAB execution remains unverified.
+
+```bash
+python3 experiments/prepare_data.py
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+octave-cli -qf --eval "addpath experiments; run_v4('data','v4_runs')"
+python3 experiments/v4_summary.py v4_runs --out v4_results
+octave-cli -qf --eval "addpath experiments; check_v4_labels('data','v4_labels.csv')"
+octave-cli -qf --eval "addpath experiments; time_v4('data','v4_times.csv',4)"
+```
+
+For a single check, prepare Yale with `--only Y` and run `paired_v4('Y','main')`. The summary validates a complete run in a dedicated output directory. V3 and earlier interfaces keep their defaults.
+
+| Study | Comparisons |
+|---|---|
+| Main | Five splits. Frozen dictionary (`start0`), unsupervised, supervision in the loss alone (`loss_only`), frozen label-assisted codes (`start10`), and joint training from them (`guided`). Also score the first-layer features of each fit. |
+| Previous version | Compare V3 and V4 guided fits on the same first three splits. |
+| Structure | On COIL20, CMUPIE and Yale, compare with `loss_only` on three splits. Retrain with one side, a single branch, tied observed codes or depths 1, 3, 4 and 5. Depth 2 is the reference. |
+| Subsets | On CMUPIE, take nested sets of 10 to 60 classes from one permutation (seed 4907) and two splits each. Refit both individual branches and the joint model without kernel ridge. |
+| Label budget | On CMUPIE, use nested 10–40% masks. The 10% rows come from main and structure. Tying codes is a constraint control, not an implementation of SGDNMF. |
+| Invariance and timing | Reverse the observed Yale class IDs, then compare centered code Gram matrices and head outputs. Time complete guided fits including preprocessing and excluding clustering. Alternate order and discard a warmup pair. |
+
+The split, fit and clustering seeds are 121000, 131000 and 141000 plus the split index. Each fit is scored with ten starts. Split-level averages are the units for comparisons. With a fixed dictionary and exact lift, repeated unsupervised fits can differ only in clustering starts. The pair table is model minus control. For MSE and losses, smaller is better. Layer rows reuse the fit diagnostics. Only their clustering scores change. The basis-only model has no nonlinear feature chain and is linear in H. Depth comparisons keep the final dimension fixed. Presets were developed on these public data families. The original input hashes and original metric helper are unavailable. Numerical comparisons with printed values are descriptive. The V1 protocol notes below also apply to metric definitions.
 
 ## V3 quick start
 

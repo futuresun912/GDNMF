@@ -23,6 +23,8 @@ rng(o.seed,'twister'); X=cast(X,o.precision); H0=cast(H0,o.precision);
 assert(all(isfinite(X(:))) && any(X(:)>0) && all(isfinite(H0(:))) && any(H0(:)>0), ...
     'Expected finite, nonzero data and initialization at the chosen precision.');
 if o.alpha==0, idx=[]; labels=[]; end
+canonical=isfield(o,'separate') && o.separate && ~isempty(idx);
+if canonical, [labels,vocabulary]=gdnmf_observed(idx,labels,K); end
 if isempty(idx)
     Y=zeros(0,0,o.precision); o.alpha=0;
 else
@@ -65,6 +67,11 @@ for it=1:o.max_iter
 end
 H=M.H;
 if nargout>1
+    if canonical
+        % Expose the fitted heads in the caller's original label order.
+        if ~isempty(M.U), M.U(vocabulary,:)=M.U; end
+        if ~isempty(M.V), M.V(vocabulary,:)=M.V; end
+    end
     m=struct('params',M,'history',history(1:count+1,:),'stop',reason, ...
         'idx',idx,'G1',c.G{1},'init',H0,'opts',o);
 end
@@ -94,6 +101,12 @@ if ~strcmp(o.branch,'shallow')
     for j=2:o.left
         Z=sqrt(M.F);
         len=size(Z,2);
+        if isfield(o,'exact_left') && o.exact_left && len==r
+            % sqrt(F)*I gives an exact lift through the square activation.
+            % The extra left factors remain trainable after initialization.
+            M.F=Z; M.L{j-1}=eye(r,prec);
+            continue
+        end
         J=randperm(len,min(len,r));
         F=Z(:,J)+cast(1e-6,prec);
         L=positive_fit(Z',F',1)';

@@ -1,6 +1,8 @@
 function d=gdnmf_dictionary(X,K,o)
 %GDNMF_DICTIONARY Build a feature-only spherical dictionary, without labels.
 % X is features by samples. All transforms affect pretraining only.
+% Optional o.fast uses grouped sums in spherical Lloyd updates and avoids
+% large intermediate squared arrays in Octave. Roundoff may change ties.
 validateattributes(X,{'numeric'},{'real','2d','nonempty','nonnegative','finite','nonsparse'});
 validateattributes(K,{'numeric'},{'integer','scalar','positive','<',size(X,2)});
 n=size(X,2); r=o.rank;
@@ -9,7 +11,10 @@ assert(any(strcmp(o.precision,{'single','double'})));
 X=cast(X,o.precision); assert(all(isfinite(X(:))) && any(X(:)>0));
 validateattributes(o.lloyd,{'numeric'},{'scalar','positive','integer','finite'});
 validateattributes(o.beta,{'numeric'},{'scalar','positive','real','finite'});
-Z=features(X,K,o.map);
+if ~isfield(o,'fast'), o.fast=false; end
+validateattributes(o.fast,{'numeric','logical'},{'real','scalar'});
+assert(o.fast==0 || o.fast==1,'Expected o.fast to be a Boolean flag.');
+Z=features(X,K,o.map,o.fast);
 validateattributes(o.banks,{'numeric'},{'positive','integer','scalar','finite'});
 state=rng; restore=onCleanup(@()rng(state)); %#ok<NASGU>
 rng(o.dictionary_seed,'twister');
@@ -52,27 +57,37 @@ function A=encode(Z,C,o)
 r=size(C,2); n=size(Z,2);
 for i=1:o.lloyd
     [~,group]=max(C'*Z,[],1);
-    P=cast(full(sparse((1:n)',group(:),1,n,r)),o.precision);
-    C=unit(Z*P+.05*C);
+    if o.fast
+        % Each column belongs to exactly one cluster. Sum its members
+        % directly, including a zero sum for any empty cluster.
+        T=zeros(size(C),class(Z));
+        for j=1:r
+            T(:,j)=sum(Z(:,group==j),2);
+        end
+        C=unit(T+.05*C,true);
+    else
+        P=cast(full(sparse((1:n)',group(:),1,n,r)),o.precision);
+        C=unit(Z*P+.05*C);
+    end
 end
 S=C'*Z;
 A=unit(exp(o.beta*bsxfun(@minus,S,max(S,[],1))));
 end
 
-function Z=features(X,K,kind)
+function Z=features(X,K,kind,fast)
 switch kind
 case 'mirror'
     assert(size(X,1)==1024,'Expected vectorized 32-by-32 images.');
     n=size(X,2);
     J=reshape(flip(reshape(X,32,32,n),2),[],n);
-    A=unit(bsxfun(@minus,X,mean(X,2)));
-    B=unit(bsxfun(@minus,J,mean(J,2)));
-    G=spatial_gradient(X); D=spatial_gradient(J);
+    A=unit(bsxfun(@minus,X,mean(X,2)),fast);
+    B=unit(bsxfun(@minus,J,mean(J,2)),fast);
+    G=spatial_gradient(X,fast); D=spatial_gradient(J,fast);
     % Sort within each row of a single image, never across observations.
     Q=reshape(sort(reshape(X,32,32,n),2),[],n);
-    W=unit(bsxfun(@minus,Q,mean(Q,2))); R=spatial_gradient(Q);
-    F=unit([A+B;G+D;abs(A-B);abs(G-D)]);
-    Z=unit([F;unit([W;R])]);
+    W=unit(bsxfun(@minus,Q,mean(Q,2)),fast); R=spatial_gradient(Q,fast);
+    F=unit([A+B;G+D;abs(A-B);abs(G-D)],fast);
+    Z=unit([F;unit([W;R],fast)],fast);
 case {'partial','logpca'}
     if strcmp(kind,'logpca'), X=log(.05+X); end
     X=bsxfun(@minus,X,mean(X,2));
@@ -88,8 +103,13 @@ otherwise
     Z=unit(geometry(X,kind));
 end
 end
-function X=unit(X)
-X=bsxfun(@rdivide,X,max(sqrt(sum(X.^2,1)),1e-12));
+function X=unit(X,fast)
+if nargin>1 && fast && exist('OCTAVE_VERSION','builtin')
+    t=sumsq(X,1);
+else
+    t=sum(X.^2,1);
+end
+X=bsxfun(@rdivide,X,max(sqrt(t),1e-12));
 end
 
 function Z=geometry(X,kind)
@@ -129,11 +149,11 @@ Z=F*reshape(permute(Y,[2 1 3]),p,[]);
 X=reshape(permute(reshape(Z,p,p,n),[2 1 3]),p*p,n);
 end
 
-function Z=spatial_gradient(X)
+function Z=spatial_gradient(X,fast)
  img=blur(X,cast(exp(-.5*(((1:32)'-(1:32))/1.5).^2),class(X)));
  img=reshape(img,32,32,[]);
  h=img(2:end,1:end-1,:)-img(1:end-1,1:end-1,:);
  v=img(1:end-1,2:end,:)-img(1:end-1,1:end-1,:);
  rr=sqrt(h.^2+v.^2+.001);
- Z=unit(reshape(cat(1,h./rr,v./rr),[],size(X,2)));
+ Z=unit(reshape(cat(1,h./rr,v./rr),[],size(X,2)),fast);
 end

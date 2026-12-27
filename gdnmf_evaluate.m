@@ -1,4 +1,4 @@
-function [scores, details, pred] = gdnmf_evaluate(H, y, K, repeats, seed, idx)
+function [scores, details, pred] = gdnmf_evaluate(H, y, K, repeats, seed, idx, cacheMB)
 %GDNMF_EVALUATE Cluster columns of the last-layer representation.
 % scores = [Hungarian ACC, arithmetic NMI, micro purity], averaged over
 % independent k-means++ starts. details.all and details.unlabeled each
@@ -6,9 +6,14 @@ function [scores, details, pred] = gdnmf_evaluate(H, y, K, repeats, seed, idx)
 % idx identifies labeled samples. It only affects the additional metrics
 % on the complement, which use their own optimal cluster-to-class mapping.
 % With no unlabeled samples these metrics are NaN.
+% Optional cacheMB limits an extra double Gram matrix (MiB, default 0).
+% Only k-means++ seeding uses the cache. Roundoff can change near ties.
+% If it would exceed the budget, use the original streaming products.
 if nargin < 4 || isempty(repeats), repeats = 10; end
 if nargin < 5 || isempty(seed), seed = 123; end
 if nargin < 6, idx = []; end
+if nargin < 7 || isempty(cacheMB), cacheMB = 0; end
+validateattributes(cacheMB, {'numeric'}, {'scalar','real','finite','nonnegative'});
 validateattributes(H, {'numeric'}, {'2d','nonempty','real','finite'});
 n = size(H,2);
 validateattributes(K, {'numeric'}, {'scalar','integer','>=',1,'<=',n});
@@ -35,12 +40,16 @@ rng(double(seed),'twister');
 X = double(H);
 X = bsxfun(@minus, X, mean(X,2));
 norm2 = sum(X.*X,1);
+gram = [];
+if K > 1 && K < n && ~issparse(X) && 8*n*n <= double(cacheMB)*2^20
+    gram = X'*X;
+end
 pred = zeros(n,repeats);
 details.all = zeros(repeats,3);
 details.unlabeled = nan(repeats,3);
 details.iterations = zeros(repeats,1);
 for r = 1:repeats
-    [z, details.iterations(r)] = cluster_once(X, norm2, K);
+    [z, details.iterations(r)] = cluster_once(X, norm2, K, gram);
     pred(:,r) = z;
     details.all(r,:) = metrics(y, z, K);
     if all(unlabeled)
@@ -52,7 +61,7 @@ end
 scores = mean(details.all,1);
 end
 
-function [z, iter] = cluster_once(X, norm2, K)
+function [z, iter] = cluster_once(X, norm2, K, gram)
 n = size(X,2);
 if K == n
     z = randperm(n)';
@@ -69,7 +78,9 @@ nearest = inf(1,n);
 for k = 2:K
     i = seeds(k-1);
     chosen(i) = true;
-    d = norm2 + norm2(i) - 2*(X(:,i)'*X);
+    if isempty(gram), dots = X(:,i)'*X;
+    else, dots = gram(:,i)'; end
+    d = norm2 + norm2(i) - 2*dots;
     nearest = min(nearest, max(0,d));
     nearest(chosen) = 0;
     sums = cumsum(nearest);
@@ -80,7 +91,9 @@ for k = 2:K
         for j=1:trials
             candidates(j)=find(sums > u(j,k)*sums(end),1);
         end
-        distances=bsxfun(@plus,norm2(candidates)',norm2)-2*(X(:,candidates)'*X);
+        if isempty(gram), dots = X(:,candidates)'*X;
+        else, dots = gram(:,candidates)'; end
+        distances=bsxfun(@plus,norm2(candidates)',norm2)-2*dots;
         [~,best]=min(sum(bsxfun(@min,nearest,max(0,distances)),2));
         seeds(k)=candidates(best);
     else
