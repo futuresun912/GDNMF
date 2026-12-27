@@ -33,15 +33,15 @@ plain.balance = 0;
 [Ha,ma] = gdnmf_v4(X,idx,y(idx),K,o);
 [score,details] = gdnmf_evaluate(H,y,K,10,141001,idx,96);
 free = p(q+1:end);
-[pred,scores] = gdnmf_predict(m,free);
+[pred,scores,bounded] = gdnmf_predict(m,free);
 mean(pred == y(free))
 ```
 
 - **Initialization.** The generic configuration `gdnmf_v4_config(X,K)` uses cosine features and no labels in the dictionary. Benchmark presets keep the V3 feature maps. ARface and CMUPIE use a normalized prototype affinity, an eigendecomposition of size at most `o.rank`, and four alternating orthogonal rotations and nonnegative projections. Caltech uses the leading nondegenerate centered directions of the compressed banks. COIL20 uses grouped Lloyd sums to avoid dense one-hot products. Floating-point changes can affect near ties.
 - **Label handling.** With `balance=0`, the observed classes enter only the objective. Positive balance in a preset adds K separate kernel ridge channels, ordered by first observed sample index. Class numbering cannot decide which prototype is reinforced. The learned heads are returned in the original class vocabulary. The extra channels change the latent dimension. Compare architectures at the same initialization and rank. A zero alpha in the one-call solver disables both label paths.
 - **Refinement.** The objective and square activations are unchanged. When widths match, the identity factor and an elementwise square root reproduce the initial basis up to rounding. Both factors can move during fitting. A feature-only ablation can now start at the same reconstructed data. The compact solver uses equal widths by default. The original paper sweeps decreasing widths. This is a modified optimization and initialization protocol.
-- **Scoring.** Cluster the final H for Table 2 comparisons. The seventh argument of `gdnmf_evaluate` caps a double Gram matrix for k-means++ seeding in MiB. Zero (default) or an insufficient budget uses streaming products. Fitting needs no such matrix. `details.unlabeled` rematches clusters on the complement. `gdnmf_predict` instead reads the learned label heads with no assignment or access to scoring labels. It uses the unlabeled columns of the original transductive fit. Tied or zero maxima return 0 and count as incorrect. The scores are uncalibrated.
-- **Repeated fits.** Reuse `d = gdnmf_anchors(X,K,o)` when the order, features, embedding, precision and dictionary options stay fixed. Then call `H0 = gdnmf_codes(d,idx,y(idx),o)` and `[H,m] = gdnmf_refine(X,H0,idx,y(idx),K,o)`. These lower-level functions deliberately separate the two sources of supervision. To disable the kernel ridge path set `balance=0` before computing the codes.
+- **Scoring.** Cluster the final H for Table 2 comparisons. The seventh argument of `gdnmf_evaluate` caps a double Gram matrix for k-means++ seeding in MiB. Zero (default) or an insufficient budget uses streaming products. Fitting needs no such matrix. `details.unlabeled` rematches clusters on the complement. `gdnmf_predict` instead reads the learned label heads with no assignment or access to scoring labels. It uses the unlabeled columns of the original transductive fit. Tied or zero maxima return 0 and count as incorrect. The raw scores are uncalibrated and can be very large with repeated squaring. The optional third output projects each column onto the probability simplex. It bounds squared error against any one-hot label by 2. It does not calibrate the probabilities or change clustering or hard predictions.
+- **Repeated fits.** Give `gdnmf_v4` matching cell arrays of indices and labels, for example `Hs = gdnmf_v4(X,{[],idx},{[],y(idx)},K,o)`. This computes the dictionary once, then fits independent models with exactly the same options. Request only Hs when you do not need the parameter structures. To vary settings between fits, reuse `d = gdnmf_anchors(X,K,o)` when the order, features, embedding, precision and dictionary options stay fixed. Then call `H0 = gdnmf_codes(d,idx,y(idx),o)` and `[H,m] = gdnmf_refine(X,H0,idx,y(idx),K,o)`. These lower-level functions deliberately separate the two sources of supervision. To disable the kernel ridge path set `balance=0` before computing the codes.
 
 ## Reproduce V4
 
@@ -52,6 +52,7 @@ python3 experiments/prepare_data.py
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 octave-cli -qf --eval "addpath experiments; run_v4('data','v4_runs')"
 python3 experiments/v4_summary.py v4_runs --out v4_results
+octave-cli -qf --eval "addpath experiments; check_v4_batch('data','v4_extra')"
 octave-cli -qf --eval "addpath experiments; check_v4_labels('data','v4_labels.csv')"
 octave-cli -qf --eval "addpath experiments; time_v4('data','v4_times.csv',4)"
 ```
@@ -65,6 +66,7 @@ For a single check, prepare Yale with `--only Y` and run `paired_v4('Y','main')`
 | Structure | On COIL20, CMUPIE and Yale, compare with `loss_only` on three splits. Retrain with one side, a single branch, tied observed codes or depths 1, 3, 4 and 5. Depth 2 is the reference. |
 | Subsets | On CMUPIE, take nested sets of 10 to 60 classes from one permutation (seed 4907) and two splits each. Refit both individual branches and the joint model without kernel ridge. |
 | Label budget | On CMUPIE, use nested 10–40% masks. The 10% rows come from main and structure. Tying codes is a constraint control, not an implementation of SGDNMF. |
+| Batch processing | Compare three independent guided fits with one three-mask call on Yale, COIL20 and CMUPIE. Check exact equality. In a separate depth stress test, compare raw and projected squared error on the unobserved columns. |
 | Invariance and timing | Reverse the observed Yale class IDs, then compare centered code Gram matrices and head outputs. Time complete guided fits including preprocessing and excluding clustering. Alternate order and discard a warmup pair. |
 
 The split, fit and clustering seeds are 121000, 131000 and 141000 plus the split index. Each fit is scored with ten starts. Split-level averages are the units for comparisons. With a fixed dictionary and exact lift, repeated unsupervised fits can differ only in clustering starts. The pair table is model minus control. For MSE and losses, smaller is better. Layer rows reuse the fit diagnostics. Only their clustering scores change. The basis-only model has no nonlinear feature chain and is linear in H. Depth comparisons keep the final dimension fixed. Presets were developed on these public data families. The original input hashes and original metric helper are unavailable. Numerical comparisons with printed values are descriptive. The V1 protocol notes below also apply to metric definitions.
