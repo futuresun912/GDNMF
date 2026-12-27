@@ -42,8 +42,11 @@ for precision={'single','double'}
         [H,m]=gdnmf_v4(X,J,y,K,o);
         [Hc,mc]=gdnmf_refine(X,H0,J,y,K,o);
         assert(isequal(H,Hc) && isequal(m.init,H0) && isequal(m.history,mc.history));
+        [multi,mmulti]=gdnmf_v4(X,{J,mask,[]},{y,y(order),[]},K,o);
+        assert(isequal(multi{1},H) && isequal(multi{3},Hu));
+        assert(isequal(mmulti{1}.history,m.history) && isempty(mmulti{3}.idx));
         [~,mm]=gdnmf_v4(X,mask,y(order),K,o);
-        assert(isequal(mm.init,H0));
+        assert(isequal(mm.init,H0) && isequal(multi{2},mm.params.H));
         for branch={'both','deep','shallow'}
             a=o; a.branch=branch{1};
             [H,m]=gdnmf_refine(X,H0,J,y,K,a);
@@ -86,9 +89,17 @@ end
 % Zero and tied maxima both abstain. Unique winners retain their class.
 m.idx=1; m.params.branch='shallow'; m.params.H=eye(4);
 m.params.V=[1 0 3 0;1 0 2 1;0 0 1 2];
-assert(isequal(gdnmf_predict(m),[0 0 1 3]));
+[ids,S,P]=gdnmf_predict(m);
+assert(isequal(ids,[0 0 1 3]));
+assert(isequal(P(:,1),[.5;.5;0]) && all(P(:,2)==1/3));
+assert(isequal(P(:,3:4),[1 0;0 0;0 1]) && isequal(S,m.params.V));
+m.params.H=eye(2); m.params.V=[1e28 0;1e28 1e28];
+[~,~,P]=gdnmf_predict(m);
+assert(isequal(P,[.5 0;.5 1]));
+m.params.H=eye(4);
 m.params.V=[1 0 1 1]; assert(isequal(gdnmf_predict(m),[1 0 1 1]));
 must_fail(@()gdnmf_predict(m,5));
+must_fail(@()gdnmf_v4(X,{J,[]},{y},K,o));
 must_fail(@()gdnmf_v4(X,[1 1],[1 2],K,o));
 must_fail(@()gdnmf_evaluate(X,labels,K,1,1,J,-1));
 assert(isequal(rng,initial));
