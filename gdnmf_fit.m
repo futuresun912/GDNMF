@@ -34,7 +34,7 @@ end
 assert(isfinite(loss),'Nonfinite initial objective. Check input scale.');
 history=zeros(o.max_iter+1,3); history(1,:)=[loss c.reconstruction c.supervision];
 steps=zeros(o.max_iter,1); eta=o.step;
-count=0; reason='budget';
+stalls=0; count=0; reason='budget';
 for t=1:o.max_iter
     [~,d]=gdnmf_objective(M,X,idx,Y,o.alpha,c);
     % Projected, block-scaled descent for both chains at one iterate.
@@ -53,8 +53,9 @@ for t=1:o.max_iter
     count=t; steps(t)=eta;
     history(t+1,:)=[f next.reconstruction next.supervision];
     relative=(loss-f)/max(loss,eps);
+    if relative<=o.tol, stalls=stalls+1; else, stalls=0; end
     M=trial; c=next; loss=f; eta=min(.15,1.3*eta);
-    if o.tol>0 && relative<=o.tol, reason='tolerance'; break; end
+    if o.tol>0 && stalls>=o.patience, reason='tolerance'; break; end
 end
 H=M.H;
 if nargout>1
@@ -109,13 +110,13 @@ function o=options(user)
 o=struct('init','random','pre_iter',12,'max_iter',20,'tol',1e-5, ...
     'decay_rate',.3,'alpha',1,'seed',17,'precision','single', ...
     'max_L_left',2,'max_L_right',2,'step',.025,'branch','both', ...
-    'neighbors',7,'geometry','cosine','guidance',.5);
+    'neighbors',7,'geometry','cosine','guidance',.5,'patience',3);
 assert(isstruct(user) && isscalar(user),'Options must be a scalar struct.');
 names=fieldnames(user);
 for j=1:numel(names)
     k=names{j}; assert(isfield(o,k),'Unknown option %s',k); o.(k)=user.(k);
 end
-for k={'pre_iter','max_L_left','max_L_right','neighbors'}
+for k={'pre_iter','max_L_left','max_L_right','neighbors','patience'}
     validateattributes(o.(k{1}),{'numeric'},{'positive','integer','scalar','finite'});
 end
 for k={'max_iter','seed'}
@@ -128,7 +129,7 @@ for k={'decay_rate','step'}
     validateattributes(o.(k{1}),{'numeric'},{'positive','real','scalar','<=',1});
 end
 assert(any(strcmp(o.precision,{'double','single'})),'Unknown precision.');
-assert(any(strcmp(o.init,{'random','graph'})),'Unknown initialization.');
+assert(any(strcmp(o.init,{'random','graph','prototype'})),'Unknown initialization.');
 assert(any(strcmp(o.branch,{'both','shallow','deep'})),'Unknown branch.');
 assert(any(strcmp(o.geometry,{'cosine','log','contrast','hellinger','residual'})),'Unknown geometry.');
 end
@@ -146,9 +147,9 @@ end
 M.branch=o.branch;
 M.L={}; M.R={}; M.S=[]; M.F=[]; M.U=[]; M.V=[]; M.W=[];
 if strcmp(o.branch,'shallow')
-    [M.W,M.H]=factor(X,r,o,H0);
+    first=o; first.initial=true; [M.W,M.H]=factor(X,r,first,H0);
 else
-    [M.F,B]=factor(X,k,o,[]);
+    first=o; first.initial=true; [M.F,B]=factor(X,k,first,[]);
     if o.max_L_right==1, last=H0; else, last=[]; end
     [M.S,M.H]=factor(B,k,o,last);
     for i=2:o.max_L_left
@@ -184,7 +185,10 @@ end
 function [W,H]=factor(A,k,o,start)
 [m,n]=size(A);
 tiny=cast(1e-20,class(A));
-if isempty(start)
+if isempty(start) && strcmp(o.init,'prototype')
+    H=prototype(A,k,o);
+    W=regress_positive(A,H);
+elseif isempty(start)
     W=rand(m,k,class(A));
     H=rand(k,n,class(A));
 else
@@ -301,4 +305,25 @@ p=size(F,1); n=size(X,2);
 Y=reshape(F*reshape(X,p,[]),p,p,n);
 Z=F*reshape(permute(Y,[2 1 3]),p,[]);
 X=reshape(permute(reshape(Z,p,p,n),[2 1 3]),p*p,n);
+end
+
+function H=prototype(A,k,o)
+% Signed geometry only chooses positive starting coefficients. The fitted
+% matrix and its squared reconstruction loss are unchanged.
+Z=A;
+if isfield(o,'initial')
+    Z=geometry(A,o.geometry);
+elseif strcmp(o.geometry,'log')
+    Z=log(.05+A);
+end
+Z=unit(bsxfun(@minus,Z,mean(Z,2)));
+n=size(Z,2);
+C=Z(:,randperm(n,k));
+for j=1:3
+    [~,group]=max(C'*Z,[],1);
+    P=cast(full(sparse(1:n,group,1,n,k)),class(A));
+    C=unit(Z*P+.05*C);
+end
+S=C'*Z;
+H=unit(exp(4*bsxfun(@minus,S,max(S,[],1))))+cast(1e-5,class(A));
 end
