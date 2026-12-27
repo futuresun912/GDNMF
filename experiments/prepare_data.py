@@ -12,6 +12,8 @@ import hashlib
 from pathlib import Path
 import shutil
 import tempfile
+import time
+from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
 
 import numpy as np
@@ -73,8 +75,19 @@ def fetch(source, cache_dirs, offline):
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
         partial = Path(tmp) / name
-        with urlopen(source.url, timeout=120) as response, partial.open("wb") as out:
-            shutil.copyfileobj(response, out)
+        # A transient failure must not leave a truncated file in the cache.
+        for attempt in range(3):
+            try:
+                with urlopen(source.url, timeout=120) as response, partial.open("wb") as out:
+                    shutil.copyfileobj(response, out)
+                break
+            except HTTPError as exc:
+                if attempt == 2 or exc.code not in {408, 500, 502, 503, 504}:
+                    raise
+            except (URLError, TimeoutError, ConnectionError):
+                if attempt == 2:
+                    raise
+            time.sleep(2 ** attempt)
         verify(partial, source)
         partial.replace(path)
     return path
