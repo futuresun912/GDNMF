@@ -4,18 +4,69 @@ MATLAB / GNU Octave implementation of **Generalized Discriminative Deep Non-Nega
 
 [Paper](https://ijcai.org/proceedings/2023/0499.pdf) · [DOI](https://doi.org/10.24963/ijcai.2023/499) · [Original implementation and supplement](https://github.com/Gabrielx0098/GD2NMF/tree/36c52295572d95959acab2271d5b31e1c63c833a)
 
-The MATLAB / Octave solvers optimize the two-sided square-activation objective in equations (7) and (10). **V2** adds a reusable, feature-only graph, a separate optional label-guided initialization and a decoder fitted conditionally on a shared starting embedding. These additions change the published procedure. The original random-start API and V1 experiments remain available.
+The MATLAB / Octave solvers optimize the two-sided square-activation objective in equations (7) and (10). **V3** uses a spherical dictionary and can train without a sample graph or any labels in the starting codes. **V2** uses a graph that can be cached. **V1** retains the random-start implementation. All versions accept compact supervised targets, with one observed class ID per index.
 
-## Quick start
+## V3 quick start
 
-From the repository root, use a nonnegative features-by-samples matrix `X`, the known number of classes `K` and only the observed class IDs in `1:K`. Divide the benchmark matrix by its positive global maximum.
+Use a nonnegative features-by-samples matrix `X`, a known number of classes `K`, and one-based class IDs. Scale the benchmark input by its positive global maximum. Run from the repository root.
 
 ```matlab
 addpath experiments
 test_gdnmf
 test_v2
-demo_gdnmf
+test_v3
+
+% After preparing the example data
+load data/Y.mat
+K = max(y);
+rng(91001,'twister')
+p = randperm(numel(y));
+idx = p(1:ceil(.1*numel(y)));
+o = gdnmf_v3_config(X,K,'Y');
+o.seed = 101001;
+[Hu,mu] = gdnmf_v3(X,[],[],K,o);
+plain = o;
+plain.balance = 0;
+[H,m] = gdnmf_v3(X,idx,y(idx),K,plain);
+[Ha,ma] = gdnmf_v3(X,idx,y(idx),K,o);
+[score,details] = gdnmf_evaluate(H,y,K,10,111001,idx);
+mean(details.unlabeled,1)
 ```
+
+- `gdnmf_v3_config(X,K)` uses cosine geometry and `balance=0`. The label-free dictionary sees only X and K. With observations, the two nonnegative heads fit the label term in equation (10). A zero alpha disables both uses of labels in the one-call interface.
+- The optional third argument selects a public-matrix preset. The image transforms, dictionary and optional kernel ridge initializer are extensions to the published protocol. Set `balance=0` on any preset to retain its feature transforms and disable label-assisted initialization. This is the `loss_only` condition. Use empty labels for `unsup`. The preset's positive balance enables `soft`, which uses both label paths.
+- `m.init` contains the pretraining codes. `m.history` records total loss, reconstruction loss and weighted label loss. `m.G1` gives the reconstructed first-layer features. The two label heads share a nonnegative least-squares update after each accepted projected step. Set `head_steps=0` to use the previous joint gradient scheme.
+- For repeated masks, reuse `d = gdnmf_dictionary(X,K,o)` on identical inputs with matching order, feature settings, rank and precision. Then use `start = gdnmf_codes(d,idx,y(idx),o)` and `[H,m] = gdnmf_refine(X,start,idx,y(idx),K,o)`. Lower-level calls deliberately separate the two label paths.
+
+| Preset | Feature geometry before prototype learning |
+|---|---|
+| O | COIL20 intensities, reflected images, spatial gradients and within-image row quantiles |
+| AR | ARface intensities after removing leading directions of variation |
+| P27 | CMUPIE pose 27, local contrast and removal of leading directions |
+| Y | Yale log intensities and principal components |
+| C | Caltech101-20 LBP features, partial whitening and a compressed ensemble of spherical dictionaries |
+
+For a fixed dictionary width and feature dimension, prototype assignment uses a sample-by-prototype block. The optional kernel ridge path solves a dense system of size q, the number of labeled examples, and predicts in batches. It requires quadratic storage and cubic solve time in q. For a large labeled set use `balance=0`. Preprocessing costs can dominate a single fit, especially for wide image descriptors.
+
+## Reproduce V3
+
+Install NumPy, SciPy and pandas for data preparation and aggregation. The solvers and clustering code require no optional Octave packages. Tested in GNU Octave 9.4.0. MATLAB has not been tested on a licensed runtime.
+
+```bash
+python3 experiments/prepare_data.py
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+octave-cli -qf --eval "addpath experiments; run_v3('data','v3_runs')"
+python3 experiments/v3_summary.py v3_runs --out v3_results
+octave-cli -qf --eval "addpath experiments; time_v3('data','v3_times.csv',2)"
+```
+
+For a smoke test, prepare only Yale with `--only Y` and call `paired_v3('Y','main')`. Full aggregation requires all groups. The summary script checks the design, restarts, losses and scores. It writes `v3_trials.csv`, `v3_comparison.csv` and `v3_pairs.csv` locally. Pass the generated trials file instead of the run directory to recompute the two summaries.
+
+Splits, fitting and clustering use 91000, 101000 and 111000 plus the one-based seed. Each model is evaluated on the last-layer columns with ten greedy k-means++ restarts, averaged within seed before comparisons. The five main seeds use the same exclusions even for label-free controls. The `free_*` scores independently rematch clusters on those remaining samples. All samples participate in reconstruction and clustering. Performance is transductive and the presets were developed on these public benchmark families. See [prepare_data.py](experiments/prepare_data.py) for data provenance and [paper.csv](experiments/paper.csv) for the numerical references.
+
+The `control` and `core` groups together provide five loss-only fits. `structure` and `core_structure` share masks and ranks and test both types of initialization. Depth comparisons fix the last-layer rank. The tied-code control projects observed same-class codes onto equality and retains the label loss. This isolates one constraint and does not implement SGDNMF. CMUPIE subsets use nested classes selected with seed 1701. Ratio experiments use the first two masks at increasing label budgets. The timing script includes fresh preprocessing and omits clustering. Compare the two presets within each trial.
+
+## V2 quick start
 
 ```matlab
 o = gdnmf_config(X,K);               % optional third argument for a benchmark preset

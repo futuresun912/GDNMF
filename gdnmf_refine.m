@@ -16,6 +16,8 @@ for k={'alpha','tol','rate'}, validateattributes(o.(k{1}),{'numeric'},{'scalar',
 for k={'left','right','width','pre_iter'}, validateattributes(o.(k{1}),{'numeric'},{'scalar','integer','positive','finite'}); end
 validateattributes(o.max_iter,{'numeric'},{'scalar','integer','nonnegative','finite'});
 validateattributes(o.step,{'numeric'},{'scalar','positive','finite','real'});
+if ~isfield(o,'head_steps'), o.head_steps=0; end
+validateattributes(o.head_steps,{'numeric'},{'scalar','nonnegative','integer','finite'});
 old=rng; restore=onCleanup(@()rng(old)); %#ok<NASGU>
 rng(o.seed,'twister'); X=cast(X,o.precision); H0=cast(H0,o.precision);
 assert(all(isfinite(X(:))) && any(X(:)>0) && all(isfinite(H0(:))) && any(H0(:)>0), ...
@@ -38,6 +40,10 @@ count=0; reason='budget'; step=o.step;
 for it=1:o.max_iter
     [~,D]=gdnmf_objective(M,X,idx,Y,o.alpha,c);
     if o.tie && ~isempty(idx), D.H(:,idx)=(D.H(:,idx)*group)*Y; end
+    if o.head_steps>0
+        % Fit both label heads jointly after the projected update.
+        D.U(:)=0; D.V(:)=0;
+    end
     D=normalize_blocks(M,D,o);
     ok=false;
     for ls=1:22
@@ -47,6 +53,10 @@ for it=1:o.max_iter
         step=.5*step;
     end
     if ~ok, reason='line_search'; break; end
+    if o.head_steps>0 && ~isempty(idx)
+        [T,next]=heads(T,next,idx,Y,o);
+        val=next.loss;
+    end
     rel=(f-val)/max(f,eps);
     M=T; c=next; f=val; count=it;
     history(it+1,:)=[f c.reconstruction c.supervision];
@@ -126,4 +136,35 @@ for key={'H','S','F','U','V','W'}
 end
 for j=1:numel(M.L), T.L{j}=max(0,M.L{j}-s*D.L{j}); end
 for j=1:numel(M.R), T.R{j}=max(0,M.R{j}-s*D.R{j}); end
+end
+
+function [M,c]=heads(M,c,idx,Y,o)
+% With H and G fixed the two heads form a single nonnegative LS problem.
+% Evaluate products in sample space, without a square matrix of latent size.
+deep=~strcmp(M.branch,'shallow'); linear=~strcmp(M.branch,'deep');
+if deep, G=c.G{1}(:,idx); end
+if linear, H=M.H(:,idx); end
+if deep && linear, Z=[G;H]; A=[M.U M.V];
+elseif deep, Z=G; A=M.U;
+else, Z=H; A=M.V;
+end
+N=Y*Z'; pred=A*Z;
+for i=1:o.head_steps
+    A=A.*(N./max(pred*Z',1e-18));
+    pred=A*Z;
+    if deep && linear
+        U=A(:,1:size(G,1)); V=A(:,size(G,1)+1:end);
+        % Use the same evaluation order as gdnmf_objective.
+        B=U*G-Y+V*H;
+    else
+        B=pred-Y;
+    end
+    sup=.5*double(o.alpha)*double(norm(B,'fro'))^2;
+    if ~isfinite(sup) || sup>=c.supervision, break; end
+    if deep && linear, M.U=U; M.V=V;
+    elseif deep, M.U=A;
+    else, M.V=A;
+    end
+    c.supervision=sup; c.B=o.alpha*B; c.loss=c.reconstruction+sup;
+end
 end
