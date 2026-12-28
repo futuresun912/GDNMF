@@ -8,11 +8,18 @@ function [H,m]=gdnmf_paper(X,idx,labels,K,o,a)
 if nargin<5, o=gdnmf_paper_config(); end
 validateattributes(X,{'numeric'},{'2d','nonempty','real','finite','nonnegative','nonsparse'});
 [p,n]=size(X);
-for key={'calibrate','safeguard','accurate','flush_readouts','compact','balance_start','split_steps','freeze_left','freeze_right'}
+for key={'calibrate','safeguard','accurate','flush_readouts','compact','balance_start','split_steps','freeze_left','freeze_right','balance_gradient'}
     if ~isfield(o,key{1}), o.(key{1})=false; end
     validateattributes(o.(key{1}),{'logical'},{'scalar'});
 end
 assert(~o.split_steps || o.safeguard,'Split steps require the readout safeguard.');
+if o.balance_gradient
+    assert(o.safeguard && ~o.split_steps, ...
+        'Balanced directions require safeguarded joint updates.');
+end
+if isfield(o,'head_steps')
+    validateattributes(o.head_steps,{'numeric'},{'scalar','positive','integer','finite'});
+end
 validateattributes(K,{'numeric'},{'scalar','integer','positive','<=',n});
 if ~isfield(o,'readout_steps'), o.readout_steps=1; end
 validateattributes(o.readout_steps,{'numeric'},{'scalar','positive','integer','finite'});
@@ -70,6 +77,9 @@ if ~strcmp(o.branch,'shallow')
     M.L=a.L(1:o.left-1); M.R=a.R(1:o.right-1);
 end
 if o.readout_steps>1, M.readout_steps=o.readout_steps; end
+if isfield(o,'head_steps'), M.head_steps=o.head_steps; end
+if o.balance_gradient && o.freeze_left, M.fixedF=true; end
+if o.balance_gradient && o.freeze_right, M.fixedR=true; end
 if o.accurate, M.accurate=true; end
 if o.compact, M.compact=true; end
 if o.flush_readouts, M.flush_readouts=true; end
@@ -97,6 +107,10 @@ assert(isfinite(f),'Nonfinite initial loss.');
 history=zeros(o.max_iter+1,3); steps=zeros(o.max_iter,1);
 history(1,:)=[f c.reconstruction c.supervision];
 encoder=zeros(o.max_iter,1);
+if o.balance_gradient
+    diagnostics=zeros(o.max_iter,3);
+    if isempty(idx), o.step=min(o.step,.01); end
+end
 step=o.step; count=0; reason='budget';
 % In split mode first update the transformations with an independent
 % line search. Recompute the shared H,S gradient at the accepted state.
@@ -127,9 +141,24 @@ for t=1:o.max_iter
     part='all';
     if o.split_steps, part='shared'; end
     [~,D]=gdnmf_objective(M,X,idx,Y,o.alpha,c,false,false,true,part);
+    if o.balance_gradient
+        [D.H,diagnostics(t,:)]=gdnmf_code_direction(M,c,D.H,idx);
+    end
     D.H=direction(M.H,D.H);
     if ~strcmp(o.branch,'shallow'), D.S=direction(M.S,D.S); end
     if ~o.split_steps, D=chain_direction(M,D,o); end
+    if o.balance_gradient && ~isempty(M.F) && ~isempty(idx)
+        % Each factor participates in the same deep product. Keep their
+        % individual trust radii smaller than that of the shared code.
+        D.S=.5*D.S;
+        if ~o.freeze_left
+            D.F=.5*D.F;
+            for j=1:numel(D.L), D.L{j}=.5*D.L{j}; end
+        end
+        if ~o.freeze_right
+            for j=1:numel(D.R), D.R{j}=.5*D.R{j}; end
+        end
+    end
     % Retain only G1 on a possible full rollback. Split mode needs
     % the accepted chain cache if the shared trial alone is rejected.
     if o.compact
@@ -171,6 +200,7 @@ if nargout>1
     m=struct('params',M,'history',history(1:count+1,:),'steps',steps(1:count), ...
         'stop',reason,'idx',idx,'G1',c.G{1},'init',initialH,'opts',o, ...
         'pretraining',a.opts,'warm',a.warm);
+    if o.balance_gradient, m.gradient_stats=diagnostics(1:count,:); end
     if o.split_steps
         m.chain_loss=chainLoss(1:count); m.chain_steps=chainSteps(1:count);
     end

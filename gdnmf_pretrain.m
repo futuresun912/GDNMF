@@ -18,6 +18,12 @@ if isfield(o,'root_warmup')
     compress=o.root_warmup;
     assert(~compress || isfield(o,'damping'),'Root warm-up requires damping.');
 end
+scaleWarm=false;
+if isfield(o,'scale_warmup')
+    validateattributes(o.scale_warmup,{'logical'},{'scalar'});
+    scaleWarm=o.scale_warmup;
+    assert(~scaleWarm || compress,'Row scaling requires root_warmup.');
+end
 if isfield(o,'damping')
     validateattributes(o.damping,{'numeric'},{'scalar','real','finite','positive'});
     assert(~isfield(o,'momentum') || o.momentum==0, ...
@@ -63,7 +69,12 @@ if compress
     % Compress intensities only to initialize the first subproblem.
     % A normal MU sweep then fits X, with a separate trace since the
     % warm-up and the linear fit have different reconstruction targets.
-    [F,B,a.warmup_trace]=factor(sqrt(X),k,o,Bseed);
+    Z=sqrt(X);
+    if scaleWarm
+        Z=bsxfun(@rdivide,Z,max(std(Z,0,2),.01));
+    end
+    [F,B,a.warmup_trace]=factor(Z,k,o,Bseed);
+    clear Z
     before=double(norm(X-F*B,'fro'))^2;
     tiny=cast(eps,class(X));
     V=F.*((X*B')./(F*(B*B')+tiny));

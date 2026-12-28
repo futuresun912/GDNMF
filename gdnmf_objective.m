@@ -28,7 +28,7 @@ F=cache.F; G=cache.G;
 if ~strcmp(M.branch,'shallow')
     J=E*G{1}';
     if shared, d.S=F{1}'*J; end
-    if chains
+    if chains && ~(encoderOnly && isfield(M,'fixedF'))
         a=J*M.S';
         for l=1:numel(M.L)
             z=a.*(2*cache.ZL{l});
@@ -45,7 +45,7 @@ if ~strcmp(M.branch,'shallow')
     end
     for l=1:numel(M.R)
         z=b.*(2*cache.ZR{l});
-        if chains, d.R{l}=z*G{l+1}'; end
+        if chains && ~(encoderOnly && isfield(M,'fixedR')), d.R{l}=z*G{l+1}'; end
         if ~shared && l==numel(M.R), return; end
         b=M.R{l}'*z;
     end
@@ -136,6 +136,8 @@ if isempty(idx) || alpha==0, return; end
 H=H(:,idx); G=G(:,idx);
 if deep, numU=Y*G'; end
 if linear, numV=Y*H'; end
+% More label-only sweeps can be done without another product with X.
+if isfield(M,'head_steps'), iters=M.head_steps; end
 for t=1:iters
     if deep
         pred=M.U*G;

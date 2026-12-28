@@ -1,0 +1,51 @@
+function [proposal,stats]=gdnmf_code_direction(M,c,g,idx)
+%GDNMF_CODE_DIRECTION Balanced trial for the final code in Eq. (10).
+% Inputs are the current model, its forward cache, the full derivative
+% with respect to H, and observed columns only. No target is added.
+% stats = [reconstruction norm, supervision norm, fallback flag].
+H=M.H; rec=g;
+if ~isempty(idx)
+    % The cached label residual already includes alpha.
+    if strcmp(M.branch,'shallow')
+        v=M.V'*c.B;
+    else
+        v=M.U'*c.B;
+        for j=1:numel(M.R)
+            v=M.R{j}'*(v.*(2*c.ZR{j}(:,idx)));
+        end
+        if strcmp(M.branch,'both'), v=v+M.V'*c.B; end
+    end
+    rec(:,idx)=rec(:,idx)-v;
+    supNorm=norm(v,'fro');
+else
+    supNorm=0;
+end
+stats=[double(norm(rec,'fro')),double(supNorm),0];
+if isempty(idx)
+    % Keep the original direction when no label gradient is available.
+    proposal=g;
+    return
+end
+% Suppress the common component while retaining some radial motion.
+proposal=bsxfun(@minus,rec,.98*mean(rec,1));
+if supNorm>0
+    % Share a change of coordinates across samples. For the centered
+    % normalized code C, multiply the sparse supervised derivative by
+    % I+C'*C using two narrow products, never forming a sample Gram matrix.
+    C=bsxfun(@minus,H,mean(H,2));
+    C=bsxfun(@rdivide,C,max(sqrt(sum(C.^2,1)),1e-8));
+    v=bsxfun(@minus,v,mean(v,1));
+    delta=(v*C(:,idx)')*C;
+    delta(:,idx)=delta(:,idx)+v;
+    a=norm(proposal,'fro'); b=norm(delta,'fro');
+    if b>0, proposal=proposal+(5*a/b)*delta; end
+end
+% Mixing the two derivatives can spoil descent. Check the feasible
+% direction, then backtrack on the original joint loss in gdnmf_paper.
+proposal(H==0 & proposal>0)=0;
+slope=dot(proposal(:),g(:));
+if ~isfinite(slope) || slope<=0
+    proposal=g;
+    stats(3)=1;
+end
+end

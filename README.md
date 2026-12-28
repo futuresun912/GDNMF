@@ -4,6 +4,68 @@ MATLAB / GNU Octave implementation of **Generalized Discriminative Deep Non-Nega
 
 [Paper](https://ijcai.org/proceedings/2023/0499.pdf) · [DOI](https://doi.org/10.24963/ijcai.2023/499) · [Original implementation and supplement](https://github.com/Gabrielx0098/GD2NMF/tree/36c52295572d95959acab2271d5b31e1c63c833a)
 
+## V9 · Balanced refinement without spectral initialization
+
+Start with `gdnmf_v9_config(X,K)`. This experimental solver keeps the two nonlinear chains, square activation, observed-label mask and objectives (7) and (10). It uses a different optimizer and initialization schedule from the paper. It does not build a graph, perform an eigendecomposition, append class scores to the representation or need a dataset name. Earlier solvers remain available.
+
+### Train on observed labels
+
+Use a nonnegative feature-by-sample matrix. For the Yale example, run `python3 experiments/prepare_data.py --only Y` from the repository root first. Supply the known class count K. Labels outside J enter only the evaluation.
+
+```matlab
+addpath experiments
+load data/Y.mat
+K = 15;
+seed = 181;
+rng(151000+seed,'twister')
+order = randperm(size(X,2));
+J = order(1:ceil(.1*size(X,2)));
+o = gdnmf_v9_config(X,K);
+o.seed = 161000+seed;
+a = gdnmf_pretrain(X,o);
+[H,m] = gdnmf_paper(X,J,y(J),K,o,a);
+[Hu,mu] = gdnmf_paper(X,[],[],K,o,a);
+scores = gdnmf_evaluate(H,y,K,10,171000+seed,J,96)
+start = gdnmf_evaluate(m.init,y,K,10,171000+seed,J,96)
+```
+
+### Changes to training
+
+- **Starting factors.** V9 retains random nonnegative factors, the identity bridge and the V8 default for ordinary inputs. For more features than samples it uses decay 0.7, damping 1 and eight pretraining sweeps per active subproblem. For other inputs with a square-root warm-up and column energies whose coefficient of variation is at most 1%, it divides each warm-up row by its standard deviation floored at 0.01 and uses damping 0.3. This scaling only initializes the first linear subproblem. Refinement always fits the original X. These are empirical choices developed on the public benchmarks. The `matched` profile leaves V8 pretraining intact.
+- **Code gradient.** Separate the derivative of H into reconstruction and observed-label contributions. Suppress 98% of the common per-column reconstruction component. Center the supervised derivative across coordinates. With C the row-centered, column-normalized current H, propose a shared coordinate update by multiplying this supervised derivative on the right by I + CᵀC. The implementation uses only the observed columns in the first product and never allocates an n-by-n matrix. Scale the resulting term to five times the norm of the adjusted reconstruction direction. This is a trial direction, not a new loss term. Fall back to the ordinary gradient if the feasible direction fails the descent check.
+- **Step selection.** In the supervised run, the relative step radius of each active transformation and S is half that of H. The initial step is 0.05. Without labels the standard direction and 0.01 initial step apply. Three joint sweeps replace the four V8 sweeps. The label weight remains 10. Refine W twice and U and V four times using multiplicative updates on their own subproblems. Both the projected trial and the following readout updates must pass the original objective check. `m.gradient_stats` reports raw reconstruction and supervised gradient norms for H and a fallback flag per accepted iteration.
+- **Optional decoder.** For reconstruction, call `[W,info] = gdnmf_polish_decoder(X,m)` on the same input and use `W` in place of `m.params.W`. The default is two nonnegative coordinate sweeps using cached cross-products. An increase in reconstruction loss discards the proposal. The function leaves m, H and both class readouts unchanged. The primary clustering and masking experiments omit this step. The extra masked decoder comparison applies it to both versions on identical starts.
+
+### Separate pretraining, joint refinement and supervision
+
+Use the same random index, column order, cache and label subset for paired comparisons. The first four settings form a crossed experiment. The fifth repeats the V9 fit and changes which transformations can update.
+
+| Block | Pretraining | Refinement | Additional comparisons |
+| --- | --- | --- | --- |
+| control | V8 | V8 | Unsupervised and semi-supervised |
+| matched | V8 | V9 | Freeze each side or both, permute observed labels |
+| previous | V9 | V8 | Freeze each side or both |
+| joint | V9 | V9 | Raw and equalized starting codes, permuted labels |
+| factor | V9 | V9 | Freeze each side or both, change one depth at a time |
+
+The frozen groups always train H, S and the readouts. `fixed_left` freezes F and L, `fixed_right` freezes R, and `fixed_both` freezes all three. The depth controls can differ in initial loss and code dimension. A positive factorial interaction alone does not imply a higher ACC than each one-sided control. The 10% hidden-entry experiment fits row-mean-imputed matrices and measures transductive recovery on the masked positions of the preprocessed input. It cannot establish generalization to new examples.
+
+### Repeat the V9 experiments
+
+Use NumPy and SciPy for data preparation. The summary only requires the Python standard library. Each dataset can run in its own Octave process. For a quick check use `v9_suite('Y','data','v9_runs',181,'joint')`. The full summary checks all five datasets, all five blocks and ten k-means++ starts per representation.
+
+```sh
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+python3 experiments/prepare_data.py
+octave-cli -qf --eval "addpath experiments; test_v8; test_v9"
+python3 experiments/test_v9_summary.py
+octave-cli -qf --eval "addpath experiments; run_v9('data','v9_runs')"
+octave-cli -qf --eval "addpath experiments; for key={'Y','O','P27','C','AR'}, v9_holdout(key{1},'data','hidden9',181:186,'joint','mask9'); v9_holdout(key{1},'data','hidden8',181:186,'previous','mask8'); v9_decoder(key{1},'data','decoder9'); v9_timing(key{1},'data','timing9'); end"
+python3 experiments/v9_summary.py v9_runs --held hidden9 --previous-held hidden8 --decoder decoder9 --timing timing9 --mask-decoder mask9 mask8 --out v9_results
+```
+
+The study uses indices 181 through 186. The V8 seed offsets below are unchanged. Table 2 comparisons average all ten clustering starts before averaging splits. `head_acc` measures direct prediction on unlabeled columns without rematching. `head_macro` averages recall over classes represented there, `majority` uses the most frequent observed class and `coverage` is the fraction of unlabeled examples whose class appears in training. The clustering metric `free_acc` separately matches clusters on unlabeled columns. Scores and contrasts use 0–1 units. The separate timing test warms up both solvers, alternates their order and uses the same V9 cache for both. It excludes pretraining and clustering. Decoder timings add the extra measured CPU cost to the main run for an estimate. Repeated runs on the same public matrices are dependent.
+
 ## V8 · Random-start training and two-sided ablations
 
 Use `gdnmf_v8_config(X,K)` to train from random factors without an external embedding, a sample graph, an eigendecomposition or a dataset ID. This is an experimental solver for the same two-sided architecture and objectives (7) and (10). The V7 spectral profile and the earlier solver remain available separately. Keep their results separate when comparing to Table 2.
