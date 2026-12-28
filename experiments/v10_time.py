@@ -14,7 +14,7 @@ def _replays(path, dataset, fits, seeds, version):
     data = read(path)
     pairs = {(int(r["seed"]), int(r["version"]), r["model"]): r for r in data}
     def models(v):
-        return MODELS + ("short_unsup", "short_semi") if v == 11 else MODELS
+        return MODELS + ("short_unsup", "short_semi") if version >= 11 and v == version else MODELS
     expected = {(i, v, m) for i in seeds for v in blocks for m in models(v)}
     if len(data) != len(expected) or pairs.keys() != expected:
         raise ValueError(f"Missing, duplicate or unexpected timing trials in {dataset}")
@@ -65,7 +65,7 @@ def timing_rows(folder, fits, seeds=SEEDS, version=10):
                     row[f"v{new_v}_{phase}_cpu"] = median(new)
                 row[ratio] = median(a / b for a, b in zip(old, new))
             row["faster"] = sum(a > b for a, b in zip(times[old_v]["total"], times[new_v]["total"]))
-            if version == 11:
+            if version >= 11:
                 short = [pairs[i, version, "short_" + m] for i in seeds]
                 total = [float(r["pre_cpu"]) + float(r["fit_cpu"]) for r in short]
                 row["short_cpu"] = median(total)

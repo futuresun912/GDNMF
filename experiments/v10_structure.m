@@ -10,19 +10,24 @@ if nargin<4, version=10; end
 switch version
 case 10, configure=@gdnmf_v10_config;
 case 11, configure=@gdnmf_v11_config;
-otherwise, error('Expected solver version 10 or 11.');
+case 12, configure=@gdnmf_v12_config;
+otherwise, error('Expected solver version 10, 11 or 12.');
 end
 state=rng; restore=onCleanup(@()rng(state)); %#ok<NASGU>
 if ~exist(out,'dir'), mkdir(out); end
 s=load(fullfile(folder,'P27.mat')); labels=s.y(:)';
 assert(isequal(size(s.X),[1024 2856]) && isequal(unique(labels),1:68));
+counts=[20 30 40 50 60 68];
+% Include the 10-class point plotted in Figure 3 as well as the
+% 68-class paired reference. Older versions retain their original grids.
+if version==12, counts=[10 counts]; end
 for seed=seeds
     rng(191000+seed,'twister'); classes=randperm(68);
     path=fullfile(out,sprintf('P27_%03d.csv',seed));
     fid=fopen(path,'w'); assert(fid>=0); file=onCleanup(@()fclose(fid));
     fprintf(fid,['dataset,classes,model,seed,n,q,class_ids,mask,depth,rank,alpha,decay,' ...
         'initial,loss,repeat,acc,nmi,purity,free_acc,free_nmi,free_purity\n']);
-    for K=[20 30 40 50 60 68]
+    for K=counts
         ids=sort(classes(1:K));
         [keep,local]=ismember(labels,ids);
         X=s.X(:,keep); y=local(keep); n=size(X,2);
@@ -33,7 +38,7 @@ for seed=seeds
         names={'shallow','deep','full'};
         if K==68
             assert(all(keep) && isequal(y,labels));
-            a=prefixes(X,o);
+            a=gdnmf_prefixes(X,o);
             names=[names,{'depth1','depth3','depth4','depth5'}];
         else
             a=gdnmf_pretrain(X,o);
@@ -66,17 +71,4 @@ for seed=seeds
     end
     clear file
 end
-end
-
-function a=prefixes(X,o)
-% Pretraining draws all left factors before the right factors. Growing
-% both chains at once would change the start of the depth-two right fit.
-% Grow the right chain with left depth two, then append the independent
-% left extension. Use the actual decay widths even when smaller than K.
-assert(o.left==2 && o.right==2 && o.right_iter==o.pre_iter);
-r=o; r.right=5; a=gdnmf_pretrain(X,r);
-l=o; l.left=5; l.right=1; c=gdnmf_pretrain(X,l);
-assert(isequal(a.F,c.F(1:2)) && isequal(a.G{1},c.G{1}) && isequal(a.S,c.S));
-a.F=c.F; a.L=c.L; a.opts.left=5;
-a.trace=[c.trace,a.trace(4:end)];
 end

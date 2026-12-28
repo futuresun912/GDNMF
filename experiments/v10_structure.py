@@ -41,12 +41,16 @@ def _check(rows, seed, k, model, full):
     return dict(depth=depth, rank=rank, **{s: mean(float(x[s]) for x in rows) for s in SCORES})
 
 
-def structure_rows(folder, fits, seeds=SEEDS):
+def structure_rows(folder, fits, seeds=SEEDS, include_ten=False):
     """Average ten starts per seed, then equally weighted paired seeds.
 
     Full at K=68 also serves as depth two. Positive NMI differences and wins
     favor full over the row model. Depth changes width as well as layer count.
     """
+    counts = (10,) + CLASSES if include_ten else CLASSES
+    models = dict(MODELS)
+    if include_ten:
+        models[10] = BRANCHES
     seeds = tuple(seeds)
     if not seeds or len(seeds) != len(set(seeds)):
         raise ValueError("Expected distinct structure seeds")
@@ -55,10 +59,10 @@ def structure_rows(folder, fits, seeds=SEEDS):
         groups = defaultdict(list)
         for r in read(Path(folder) / f"P27_{seed}.csv"):
             groups[int(r["classes"]), r["model"]].append(r)
-        if groups.keys() != {(k, m) for k in CLASSES for m in MODELS[k]}:
+        if groups.keys() != {(k, m) for k in counts for m in models[k]}:
             raise ValueError(f"Incomplete or unexpected structure groups in {seed}")
         previous = set()
-        for k in CLASSES:
+        for k in counts:
             full = groups[k, "full"][0]
             ids = [int(x) for x in full["class_ids"].split("-")]
             mask = [int(x) for x in full["mask"].split("-")]
@@ -68,7 +72,7 @@ def structure_rows(folder, fits, seeds=SEEDS):
                     or min(mask) < 1 or max(mask) > 42 * k):
                 raise ValueError(f"Invalid nested subset or label mask in {seed} K={k}")
             previous = set(ids)
-            for model in MODELS[k]:
+            for model in models[k]:
                 results[k, model].append(_check(groups[k, model], seed, k, model, full))
         ref = fits["P27", "joint", seed, "semi"]
         replay = results[68, "full"][-1]

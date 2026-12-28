@@ -1,8 +1,9 @@
 function gdnmf_paired_trials(id,X,y,K,o,out,seeds,block,names)
-%GDNMF_PAIRED_TRIALS Shared V10 and V11 evaluator, with one cache per seed.
-% Call through v10_suite or v11_suite to set the study protocol and RNG guard.
+%GDNMF_PAIRED_TRIALS Shared V10–V12 evaluator, with one cache per seed.
+% Call through the version-specific suite to set the study protocol and RNG guard.
 n=numel(y); setup=0;
 damping=o.damping;
+sync=any(strcmp(block,{'sync','sync11'}));
 for seed=seeds
     rng(151000+seed,'twister'); perm=randperm(n); q=ceil(.1*n);
     J=perm(1:q); T=perm(q+1:end);
@@ -28,7 +29,7 @@ for seed=seeds
         assert(tf>=0); tracer=onCleanup(@()fclose(tf));
         fprintf(tf,'dataset,block,seed,model,iteration,step,rec_gain,before,encoder,after,reconstruction,prior_rec\n');
     end
-    if strcmp(block,'sync')
+    if sync
         o.tol=0;
         if isfield(o,'schedule'), o=rmfield(o,'schedule'); end
         o.schedule=v11_common_steps(X,J,y(J),K,o,a);
@@ -59,6 +60,8 @@ for seed=seeds
             case 'feature', b.left=1;
             case 'basis', b.right=1;
             case 'shuffled', L=L(order);
+            case 'code', b.transport(2)=0;
+            case 'steady', b.transport(4)=0;
             end
             ts=cputime; timer=tic;
             [H,m]=gdnmf_paper(X,I,L,K,b,cache);
@@ -73,7 +76,7 @@ for seed=seeds
             end
             steps=numel(m.steps); stop=m.stop;
             if trace
-                if strcmp(block,'sync'), assert(isequal(o.schedule,m.steps)); end
+                if sync, assert(isequal(o.schedule,m.steps)); end
                 for t=1:steps
                     fprintf(tf,'%s,%s,%d,%s,%d,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g\n', ...
                         id,block,seed,name,t,m.steps(t),m.encoder_rec_gain(t),h(t,1), ...

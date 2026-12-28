@@ -3,11 +3,11 @@ function v10_holdout(id,folder,out,seeds,profile,version)
 % Fit ordinary GDNMF to a row-mean-filled matrix. The true missing values
 % enter only the post-fit errors. This is a transductive diagnostic.
 if nargin<6, version=10; end
-assert(isscalar(version) && any(version==[10 11]));
+assert(isscalar(version) && any(version==[10 11 12]));
 if nargin<2, folder='data'; end
 % Use only Z to choose the adaptive profile in each trial.
 if nargin<5, profile='joint'; end
-sync=strcmp(profile,'sync') && version==11;
+sync=strcmp(profile,'sync') && version>=11;
 assert(sync || any(strcmp(profile,{'joint','control'})));
 if nargin<3, out='v10_holdout'; end
 if nargin<4, seeds=201:206; end
@@ -29,7 +29,9 @@ for seed=seeds
     center=sum(double(Z),2)./sum(~hide,2);
     [row,~]=find(hide); Z(hide)=center(row);
     solver=version-strcmp(profile,'control');
-    if solver==11
+    if solver==12
+        o=gdnmf_v12_config(Z,K);
+    elseif solver==11
         o=gdnmf_v11_config(Z,K);
     elseif solver==9
         o=gdnmf_v9_config(Z,K);

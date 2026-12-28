@@ -8,15 +8,21 @@ o.tol=0;
 [~,full]=gdnmf_paper(X,J,y,K,o,a);
 schedule=full.steps;
 assert(numel(schedule)==o.max_iter,'Full model stopped before the budget.');
+% Identical accepted steps imply identical iterates from the fixed cache,
+% even if the earlier proposal was backtracked. Store only step vectors,
+% not the (much larger) trained models or latent codes.
+accepted=cell(1,4);
+accepted{1}=schedule;
 for pass=1:o.max_iter
     previous=schedule;
     for mask=0:3
-        if pass==1 && mask==0, continue; end
+        if isequal(accepted{mask+1},previous), continue; end
         o.freeze_left=bitand(mask,1)>0;
         o.freeze_right=bitand(mask,2)>0;
         o.schedule=previous;
         [~,m]=gdnmf_paper(X,J,y,K,o,a);
         assert(numel(m.steps)==o.max_iter,'No jointly feasible replay.');
+        accepted{mask+1}=m.steps;
         schedule=min(schedule,m.steps);
     end
     if isequal(schedule,previous), return; end
