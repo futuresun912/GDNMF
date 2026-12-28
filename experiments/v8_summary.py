@@ -26,7 +26,7 @@ FROZEN = {"seed", "pre", "start"}
 TIMES = ("setup_s", "pre_s", "pre_cpu", "fit_s", "fit_cpu", "eval_s")
 
 
-def validate(key, rows):
+def validate(key, rows, *, config=None, max_pre=None, max_steps=None):
     d, block, i, model = key
     p, n, k = SHAPES[d]
     if sorted(int(r["repeat"]) for r in rows) != list(range(1, 11)):
@@ -48,11 +48,15 @@ def validate(key, rows):
     damping = 0 if legacy else (3 if d == "O" else .1)
     expected = dict(n=n, classes=k, q=math.ceil(.1*n) if supervised else 0,
                     alpha=10 if supervised else 0, decay=decay, rank=rank, damping=damping)
+    if config is not None:
+        expected.update(config)
     if any(float(fixed[k]) != v for k, v in expected.items()):
         raise ValueError(f"Incorrect input, rank or configuration in {key}")
     if any(not 0 <= float(fixed[t]) < math.inf for t in TIMES):
         raise ValueError(f"Invalid clock in {key}")
     cap = 120 if block in ("control", "cold") else 32 if legacy else 13
+    if max_pre is not None:
+        cap = max_pre
     if not 0 < int(fixed["pre_steps"]) <= cap:
         raise ValueError(f"Invalid pretraining budget for {key}")
     if block != "graph" and float(fixed["setup_s"]) != 0:
@@ -63,7 +67,9 @@ def validate(key, rows):
         if not (0 <= b <= a < math.inf and min(c, e, gain) >= 0 and (supervised or e == 0)
                 and math.isclose(c+e, b, rel_tol=1e-9) and gain <= a-b+1e-8*max(1, a)):
             raise ValueError(f"Invalid objective accounting for {key}")
-        if not 0 < int(fixed["steps"]) <= (8 if model == "twice" else 4):
+        if max_steps is None:
+            max_steps = 8 if model == "twice" else 4
+        if not 0 < int(fixed["steps"]) <= max_steps:
             raise ValueError(f"Invalid refinement budget in {key}")
         if not all(0 <= float(fixed[k]) < math.inf for k in ("drift", "step_sum", "chain_step_sum")):
             raise ValueError(f"Invalid step diagnostics for {key}")
@@ -76,10 +82,12 @@ def validate(key, rows):
     return dict(fixed, **{k: mean(float(r[k]) for r in rows) for k in SCORES})
 
 
-def load(folder):
+def load(folder, *, blocks=None, validator=validate):
+    if blocks is None:
+        blocks = BLOCKS
     fits = {}
     for d in SHAPES:
-        for block, (seeds, models) in BLOCKS.items():
+        for block, (seeds, models) in blocks.items():
             for i in seeds:
                 path = folder/f"{d}_{block}_{i:03}.csv"
                 records = defaultdict(list)
@@ -91,16 +99,17 @@ def load(folder):
                     raise ValueError(f"Missing or unexpected models in {path}")
                 for model in models.split():
                     key = (d, block, i, model)
-                    fits[key] = validate(key, records[model])
+                    fits[key] = validator(key, records[model])
     return fits
 
 
-def table2(fits):
+def table2(fits, profiles=None):
     refs = read(Path(__file__).with_name("paper.csv"))
     rows = []
-    profiles = {b: (b, seeds) for b, (seeds, models) in BLOCKS.items() if "unsup" in models.split()}
-    profiles.update(joint_first=("joint", NEW[:3]), joint_extra=("joint", NEW[3:]),
-                    split_first=("main", DEV[:3]))
+    if profiles is None:
+        profiles = {b: (b, seeds) for b, (seeds, models) in BLOCKS.items() if "unsup" in models.split()}
+        profiles.update(joint_first=("joint", NEW[:3]), joint_extra=("joint", NEW[3:]),
+                        split_first=("main", DEV[:3]))
     for profile, (b, seeds) in profiles.items():
         for ref in refs:
             d, m = ref["dataset"], ref["variant"]
@@ -151,14 +160,16 @@ def pair_rows(fits):
     return pairs
 
 
-def factorial(fits):
+def factorial(fits, blocks=None):
     # A = both trained, B = right only, C = left only, D = neither.
     # Positive values consistently favor training. Compare the training
     # objective as minus loss divided by the shared starting objective.
     rows = []
-    for b in ("factor", "paired", "coupled"):
+    if blocks is None:
+        blocks = {b: BLOCKS[b][0] for b in ("factor", "paired", "coupled")}
+    for b, seeds in blocks.items():
         for d in SHAPES:
-            for i in BLOCKS[b][0]:
+            for i in seeds:
                 refs = [fits[d, b, i, name] for name in FACTOR.split()]
                 initial = float(refs[0]["initial"])
                 if any(float(x["initial"]) != initial for x in refs):
@@ -187,16 +198,16 @@ def replay(fits):
     return checks
 
 
-def held_rows(folder):
+def held_rows(folder, seeds=NEW):
     results = []
     for d, (p, n, _) in SHAPES.items():
         groups = defaultdict(dict)
         for x in read(folder/(d+".csv")):
             seed, model = int(x["seed"]), x["model"]
-            if x["dataset"] != d or seed not in NEW or model in groups[seed]:
+            if x["dataset"] != d or seed not in seeds or model in groups[seed]:
                 raise ValueError(f"Bad held-out row in {d} {seed} {model}")
             groups[seed][model] = x
-        for seed in NEW:
+        for seed in seeds:
             g = groups[seed]
             if set(g) != set(FACTOR.split()):
                 raise ValueError(f"Incomplete held-out comparison for {d} {seed}")
