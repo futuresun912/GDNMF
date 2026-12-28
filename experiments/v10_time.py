@@ -1,4 +1,4 @@
-"""Check matched V9/V10 timing replays and summarize paired CPU measurements."""
+"""Check matched adjacent-version timing replays and summarize paired CPU measurements."""
 import math
 from pathlib import Path
 from statistics import median
@@ -7,22 +7,27 @@ from v6_summary import SHAPES, read
 
 SEEDS = range(201, 207)
 MODELS = ("unsup", "semi")
-BLOCKS = {9: "control", 10: "joint"}
 
 
-def _replays(path, dataset, fits):
+def _replays(path, dataset, fits, seeds, version):
+    blocks = {version-1: "control", version: "joint"}
     data = read(path)
     pairs = {(int(r["seed"]), int(r["version"]), r["model"]): r for r in data}
-    expected = {(i, v, m) for i in SEEDS for v in BLOCKS for m in MODELS}
+    def models(v):
+        return MODELS + ("short_unsup", "short_semi") if v == 11 else MODELS
+    expected = {(i, v, m) for i in seeds for v in blocks for m in models(v)}
     if len(data) != len(expected) or pairs.keys() != expected:
         raise ValueError(f"Missing, duplicate or unexpected timing trials in {dataset}")
-    for t, seed in enumerate(SEEDS):
-        for v, block in BLOCKS.items():
+    for t, seed in enumerate(seeds):
+        for v, block in blocks.items():
             pre = pairs[seed, v, "unsup"]
-            for model in MODELS:
+            for model in models(v):
                 r = pairs[seed, v, model]
-                fit = fits[dataset, block, seed, model]
-                if (r["dataset"] != dataset or int(r["order"]) != 1 + (t + v - 9) % 2
+                if model.startswith("short_"):
+                    fit = fits[dataset, "short", seed, model[6:]]
+                else:
+                    fit = fits[dataset, block, seed, model]
+                if (r["dataset"] != dataset or int(r["order"]) != 1 + (t + v - version + 1) % 2
                         or any(r[k] != fit[k] for k in ("initial", "loss"))
                         or any(r[k] != pre[k] for k in ("pre_cpu", "pre_s"))
                         or any(not 0 < float(r[k]) < math.inf
@@ -31,20 +36,21 @@ def _replays(path, dataset, fits):
     return pairs
 
 
-def timing_rows(folder, fits):
+def timing_rows(folder, fits, seeds=SEEDS, version=10):
     """Return one row per dataset and model, with medians over six seeds.
 
     Each standalone total includes one pretraining plus that model's fit.
-    Ratios are medians of paired V9/V10 timings. Faster counts CPU wins.
+    Ratios are medians of paired adjacent-version timings. Faster counts CPU wins.
     """
     rows = []
+    old_v, new_v = version-1, version
     for d in SHAPES:
-        pairs = _replays(Path(folder) / (d + ".csv"), d, fits)
+        pairs = _replays(Path(folder) / (d + ".csv"), d, fits, seeds, version)
         for m in MODELS:
-            row = dict(dataset=d, model=m, pairs=len(SEEDS))
+            row = dict(dataset=d, model=m, pairs=len(seeds))
             times = {}
-            for v in BLOCKS:
-                runs = [pairs[i, v, m] for i in SEEDS]
+            for v in (old_v, new_v):
+                runs = [pairs[i, v, m] for i in seeds]
                 times[v] = {
                     "pre": [float(r["pre_cpu"]) for r in runs],
                     "fit": [float(r["fit_cpu"]) for r in runs],
@@ -53,11 +59,17 @@ def timing_rows(folder, fits):
                 }
             for phase, ratio in (("pre", "pre_ratio"), ("fit", "fit_ratio"),
                                  ("total", "cpu_ratio"), ("wall", "wall_ratio")):
-                old, new = times[9][phase], times[10][phase]
+                old, new = times[old_v][phase], times[new_v][phase]
                 if phase != "wall":
-                    row[f"v9_{phase}_cpu"] = median(old)
-                    row[f"v10_{phase}_cpu"] = median(new)
+                    row[f"v{old_v}_{phase}_cpu"] = median(old)
+                    row[f"v{new_v}_{phase}_cpu"] = median(new)
                 row[ratio] = median(a / b for a, b in zip(old, new))
-            row["faster"] = sum(a > b for a, b in zip(times[9]["total"], times[10]["total"]))
+            row["faster"] = sum(a > b for a, b in zip(times[old_v]["total"], times[new_v]["total"]))
+            if version == 11:
+                short = [pairs[i, version, "short_" + m] for i in seeds]
+                total = [float(r["pre_cpu"]) + float(r["fit_cpu"]) for r in short]
+                row["short_cpu"] = median(total)
+                row["joint_to_short"] = median(a/b for a, b in zip(times[new_v]["total"], total))
+                row["control_to_short"] = median(a/b for a, b in zip(times[old_v]["total"], total))
             rows.append(row)
     return rows

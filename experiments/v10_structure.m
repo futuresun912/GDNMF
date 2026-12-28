@@ -1,10 +1,17 @@
-function v10_structure(folder,out,seeds)
+function v10_structure(folder,out,seeds,version)
 %V10_STRUCTURE CMUPIE branch and paired depth checks for Figure 3.
+% Use v10_structure('data','structure11',221:226,11) for V11.
 % Each seed defines nested class subsets. Retain the input column order.
 % The full model at 68 classes is also the depth-two reference.
 if nargin<1, folder='data'; end
 if nargin<2, out='structure'; end
 if nargin<3, seeds=201:206; end
+if nargin<4, version=10; end
+switch version
+case 10, configure=@gdnmf_v10_config;
+case 11, configure=@gdnmf_v11_config;
+otherwise, error('Expected solver version 10 or 11.');
+end
 state=rng; restore=onCleanup(@()rng(state)); %#ok<NASGU>
 if ~exist(out,'dir'), mkdir(out); end
 s=load(fullfile(folder,'P27.mat')); labels=s.y(:)';
@@ -22,7 +29,7 @@ for seed=seeds
         assert(n==42*K);
         rng(151000+seed,'twister'); perm=randperm(n); J=perm(1:ceil(.1*n));
         classIDs=sprintf('%d-',ids); mask=sprintf('%d-',J);
-        o=gdnmf_v10_config(X,K); o.seed=161000+seed;
+        o=configure(X,K); o.seed=161000+seed;
         names={'shallow','deep','full'};
         if K==68
             assert(all(keep) && isequal(y,labels));

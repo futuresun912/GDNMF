@@ -41,14 +41,17 @@ def _check(rows, seed, k, model, full):
     return dict(depth=depth, rank=rank, **{s: mean(float(x[s]) for x in rows) for s in SCORES})
 
 
-def structure_rows(folder, fits):
-    """Average ten starts per seed, then six equally weighted paired seeds.
+def structure_rows(folder, fits, seeds=SEEDS):
+    """Average ten starts per seed, then equally weighted paired seeds.
 
     Full at K=68 also serves as depth two. Positive NMI differences and wins
     favor full over the row model. Depth changes width as well as layer count.
     """
+    seeds = tuple(seeds)
+    if not seeds or len(seeds) != len(set(seeds)):
+        raise ValueError("Expected distinct structure seeds")
     results = defaultdict(list)
-    for seed in SEEDS:
+    for seed in seeds:
         groups = defaultdict(list)
         for r in read(Path(folder) / f"P27_{seed}.csv"):
             groups[int(r["classes"]), r["model"]].append(r)
@@ -73,7 +76,7 @@ def structure_rows(folder, fits):
         if (any(float(reference[f]) != float(ref[f]) for f in ("initial", "loss"))
                 or any(not math.isclose(replay[s], float(ref[s]), rel_tol=0, abs_tol=1e-12)
                        for s in SCORES)):
-            raise ValueError(f"Full model does not reproduce the V10 fit in {seed}")
+            raise ValueError(f"Full model does not reproduce the paired fit in {seed}")
 
     rows = []
     for (k, model), runs in results.items():

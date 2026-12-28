@@ -21,7 +21,7 @@ PROFILES = {b: (b, NEW) for b in ("joint", "control", "mu", "previous")}
 PROFILES.update(joint_first=("joint", NEW[:3]), joint_extra=("joint", NEW[3:]))
 
 
-def validate(key, rows):
+def validate(key, rows, *, legacy_control=True):
     d, block, _, model = key
     p, n, _ = SHAPES[d]
     row = rows[0]
@@ -29,7 +29,7 @@ def validate(key, rows):
     supervised = model not in FROZEN and model != "unsup"
     expected_decay = {"Y": .7, "AR": .5}.get(d, .3)
     expected_damping = {"Y": 1, "O": 3, "C": .3}.get(d, .1)
-    weight = 100 if d in ("C", "O") and block != "control" else 10
+    weight = 100 if d in ("C", "O") and (block != "control" or not legacy_control) else 10
     if (decay != expected_decay or damping != expected_damping
             or alpha != (weight if supervised else 0)):
         raise ValueError(f"Unexpected configuration for {key}")
@@ -51,9 +51,10 @@ def validate(key, rows):
     return fit
 
 
-def load(folder):
+def load(folder, *, blocks=BLOCKS, validator=validate, peers=("previous", "mu", "local")):
+    indices = blocks["joint"][0]
     expected = {f"{d}_{b}_{i:03}.csv" for d in SHAPES
-                for b, (seeds, _) in BLOCKS.items() for i in seeds}
+                for b, (seeds, _) in blocks.items() for i in seeds}
     found = {p.name for p in folder.glob("*.csv")}
     if expected != found:
         raise ValueError(f"Missing or unexpected runs: {sorted(expected ^ found)}")
@@ -63,7 +64,7 @@ def load(folder):
     starts = {}
 
     def check(key, rows):
-        result = validate(key, rows)
+        result = validator(key, rows)
         d, b, i, model = key
         if b in ("joint", "factor") and model == "semi":
             values = {int(r["repeat"]): tuple(float(r[k]) for k in SCORES) for r in rows}
@@ -71,10 +72,10 @@ def load(folder):
                 raise ValueError(f"Inconsistent replay of clustering starts for {key}")
         return result
 
-    fits = v8.load(folder, blocks=BLOCKS, validator=check)
+    fits = v8.load(folder, blocks=blocks, validator=check)
     for d in SHAPES:
-        for i in NEW:
-            for b, (_, models) in BLOCKS.items():
+        for i in indices:
+            for b, (_, models) in blocks.items():
                 a = fits[d, b, i, "semi"]
                 for name in models.split():
                     c = fits[d, b, i, name]
@@ -88,16 +89,16 @@ def load(folder):
                         fields.extend(["rank", "initial"])
                     if any(float(c[k]) != float(a[k]) for k in fields):
                         raise ValueError(f"Unmatched configuration or initial loss in {d} {b} {i} {name}")
-            for other in ("previous", "mu", "local"):
+            for other in peers:
                 b = "joint"
-                for m in BLOCKS[other][1].split():
+                for m in blocks[other][1].split():
                     if m not in ("semi", "unsup"):
                         continue
                     a, c = (fits[d, col, i, m] for col in (b, other))
                     keys = ["pre_steps", "decay", "rank", "damping", "alpha", "initial"]
                     if any(a[k] != c[k] for k in keys):
                         raise ValueError(f"Different starting states in {d} {i} {b} {other}")
-    replay(fits)
+    replay(fits, indices)
     return fits
 
 
@@ -105,13 +106,13 @@ def table2(fits):
     return v8.table2(fits, PROFILES)
 
 
-def replay(fits):
+def replay(fits, seeds=NEW):
     rows = []
     keys = SCORES + ("initial", "loss", "reconstruction", "supervision", "head_acc", "head_macro",
                      "drift", "alpha", "decay", "rank", "damping", "pre_steps", "steps",
                      "step_sum", "chain_step_sum", "chain_gain")
     for d in SHAPES:
-        for i in NEW:
+        for i in seeds:
             a, c = (fits[d, b, i, "semi"] for b in ("joint", "factor"))
             delta = max(abs(float(a[k]) - float(c[k])) for k in keys)
             if delta or a["stop"] != c["stop"]:
@@ -142,12 +143,12 @@ def comparisons(b, model):
             yield b, "basis"
 
 
-def pair_rows(fits):
+def pair_rows(fits, contrasts=comparisons):
     pairs = []
     for (d, b, i, model), a in fits.items():
         if model not in ("semi", "unsup"):
             continue
-        for ref, name in comparisons(b, model):
+        for ref, name in contrasts(b, model):
             c = fits[d, ref, i, name]
             head = drop = rec = ratio = ""
             if int(a["q"]) and int(c["q"]):
@@ -174,14 +175,14 @@ def held_rows(folder):
     return v8.held_rows(folder, NEW)
 
 
-def hidden_comparison(folder, previous):
+def hidden_comparison(folder, previous, seeds=NEW):
     """Match masks between complete solvers. Starts and weights may differ."""
     result = []
     for d in SHAPES:
         def collect(source):
             return {(int(r["seed"]), r["model"]): r for r in read(source/(d+".csv"))}
         new, old = collect(folder), collect(previous)
-        for i in NEW:
+        for i in seeds:
             for model in FACTOR.split():
                 a, b = new[i, model], old[i, model]
                 fields = ("hidden", "observed_labels", "mean_fill_rmse")

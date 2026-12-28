@@ -1,7 +1,9 @@
-function v10_timing(id,folder,out,seeds)
-%V10_TIMING Alternate complete V9 control and V10 joint runs on paired seeds.
+function v10_timing(id,folder,out,seeds,version)
+%V10_TIMING Compare adjacent solver versions on paired seeds (default 9 and 10).
 % Warm up both paths once. Each version shares one pretraining across its
 % unsupervised and semi-supervised fits. Exclude diagnostics and clustering.
+if nargin<5, version=10; end
+assert(isscalar(version) && any(version==[10 11]));
 if nargin<2, folder='data'; end
 if nargin<3, out='v10_timing'; end
 if nargin<4, seeds=201:206; end
@@ -9,7 +11,11 @@ state=rng; restore=onCleanup(@()rng(state)); %#ok<NASGU>
 if ~exist(out,'dir'), mkdir(out); end
 s=load(fullfile(folder,[id '.mat'])); X=s.X; y=s.y(:)';
 n=size(X,2); K=max(y);
-options={gdnmf_v9_config(X,K),gdnmf_v10_config(X,K)};
+if version==11
+    options={gdnmf_v10_config(X,K),gdnmf_v11_config(X,K)};
+else
+    options={gdnmf_v9_config(X,K),gdnmf_v10_config(X,K)};
+end
 fid=fopen(fullfile(out,[id '.csv']),'w');
 assert(fid>=0); guard=onCleanup(@()fclose(fid)); %#ok<NASGU>
 fprintf(fid,'dataset,seed,version,order,model,initial,loss,pre_cpu,pre_s,fit_cpu,fit_s\n');
@@ -23,15 +29,23 @@ for t=0:numel(seeds)
         a=gdnmf_pretrain(X,o);
         pre=toc(timer); preCPU=cputime-start;
         assert(~a.warm);
-        for name={'unsup','semi'}
+        names={'unsup','semi'};
+        if k+version-2==11
+            % Charge the same pretraining to both budgets. Reverse which
+            % refinement is measured first on alternate paired trials.
+            short={'short_unsup','short_semi'};
+            if mod(t,2)==0, names=[short names]; else, names=[names short]; end
+        end
+        for name=names
             b=o; I=J; L=y(J);
-            if strcmp(name{1},'unsup'), b.alpha=0; I=[]; L=[]; end
+            if strncmp(name{1},'short_',6), b.max_iter=2; end
+            if any(strcmp(name{1},{'unsup','short_unsup'})), b.alpha=0; I=[]; L=[]; end
             start=cputime; timer=tic;
             [~,m]=gdnmf_paper(X,I,L,K,b,a);
             fit=toc(timer); fitCPU=cputime-start;
             if t>0
                 fprintf(fid,'%s,%d,%d,%d,%s,%.12g,%.12g,%.12g,%.12g,%.12g,%.12g\n', ...
-                    id,seed,k+8,j,name{1},m.history(1,1),m.history(end,1),preCPU,pre,fitCPU,fit);
+                    id,seed,k+version-2,j,name{1},m.history(1,1),m.history(end,1),preCPU,pre,fitCPU,fit);
             end
             clear m
         end
