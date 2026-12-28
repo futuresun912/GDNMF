@@ -24,12 +24,19 @@ end
 if isfield(o,'gram_checks')
     validateattributes(o.gram_checks,{'logical'},{'scalar'});
 end
+sketch=isfield(o,'sketch_start') && o.sketch_start;
+if isfield(o,'sketch_start'), validateattributes(o.sketch_start,{'logical'},{'scalar'}); end
 compress=false;
 if isfield(o,'root_warmup')
     validateattributes(o.root_warmup,{'logical'},{'scalar'});
     compress=o.root_warmup;
     assert(~compress || isfield(o,'damping'),'Root warm-up requires damping.');
 end
+if isfield(o,'quarter_root')
+    validateattributes(o.quarter_root,{'logical'},{'scalar'});
+    assert(~o.quarter_root || (compress && ~sketch),'Choose one warm-up transform.');
+end
+assert(~sketch || compress,'Sketch initialization requires root warm-up.');
 scaleWarm=false;
 if isfield(o,'scale_warmup')
     validateattributes(o.scale_warmup,{'logical'},{'scalar'});
@@ -81,9 +88,17 @@ if compress
     % Compress intensities only to initialize the first subproblem.
     % A normal MU sweep then fits X, with a separate trace since the
     % warm-up and the linear fit have different reconstruction targets.
-    Z=sqrt(X);
+    if isfield(o,'quarter_root') && o.quarter_root
+        Z=X.^.25;
+    else
+        Z=sqrt(X);
+    end
     if scaleWarm
         Z=bsxfun(@rdivide,Z,max(std(Z,0,2),.01));
+    end
+    if sketch && isempty(Bseed)
+        Bseed=gdnmf_sketch_start(Z,k);
+        a.sketched=~isempty(Bseed);
     end
     [F,B,a.warmup_trace]=factor(Z,k,o,Bseed);
     clear Z
@@ -285,6 +300,22 @@ end
 function value=sqenergy(A)
 x=double(A(:));
 value=dot(x,x);
+end
+
+function B=gdnmf_sketch_start(Z,k)
+%GDNMF_SKETCH_START Random sketch of a tall pretraining matrix.
+% Center each feature, sketch, then shift each sample by its smallest
+% projected coordinate. The training data and loss are unchanged.
+% Return [] for a degenerate sketch so factor() draws ordinary coefficients.
+B=[];
+if k<2 || size(Z,2)<2, return; end
+if all(all(bsxfun(@eq,Z,Z(:,1)))), return; end
+Q=bsxfun(@minus,Z,mean(Z,2));
+R=randn(k,size(Q,1),class(Q))*Q;
+B=max(0,bsxfun(@minus,R,min(R,[],1)));
+s=norm(B,'fro');
+if ~(s>0 && isfinite(s)), B=[]; return; end
+B=B*(sqrt(numel(B))/max(1,s));
 end
 
 function v=inner(A,B)

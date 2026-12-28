@@ -13,7 +13,10 @@ function [loss,d,cache,M] = gdnmf_objective(M,X,idx,Y,alpha,cache,forwardOnly,up
 % 'resolve' call. Never differentiate an unresolved trial.
 if nargin<10, part='all'; end
 if nargin<9, encoderOnly=false; end
-chains=~strcmp(part,'shared'); shared=~strcmp(part,'chains');
+% A transform-first prediction needs only the H derivative. Avoid
+% E*G' and all gradients of F, L, S and R for that temporary state.
+codeOnly=strcmp(part,'code');
+chains=~strcmp(part,'shared') && ~codeOnly; shared=~strcmp(part,'chains');
 if nargin<8, updateMU=false; end
 if updateMU, assert(nargout==4,'MU requires updated parameters.'); end
 if nargin<6 || isempty(cache)
@@ -43,8 +46,10 @@ d = M;
 E=cache.E; B=cache.B;
 F=cache.F; G=cache.G;
 if ~strcmp(M.branch,'shallow')
-    J=E*G{1}';
-    if shared, d.S=F{1}'*J; end
+    if ~codeOnly
+        J=E*G{1}';
+        if shared, d.S=F{1}'*J; end
+    end
     if chains && ~(encoderOnly && isfield(M,'fixedF'))
         a=J*M.S';
         for l=1:numel(M.L)

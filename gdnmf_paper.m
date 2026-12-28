@@ -43,6 +43,10 @@ if isfield(o,'predict_radius')
     validateattributes(o.predict_radius,{'numeric'},{'real','scalar','finite','>=',0,'<=',1});
     assert(isfield(o,'transport'),'Prediction requires cosine transport.');
 end
+if isfield(o,'predict_chains')
+    validateattributes(o.predict_chains,{'logical'},{'scalar'});
+    assert(~o.predict_chains || joint,'Prediction requires safeguarded joint steps.');
+end
 if isfield(o,'schedule')
     validateattributes(o.schedule,{'numeric'},{'vector','real','finite','positive','numel',o.max_iter});
     assert(joint,'Schedule replay requires joint steps.');
@@ -178,6 +182,8 @@ if o.balance_gradient
     if transport, mixing=zeros(o.max_iter,1); end
     if isempty(idx), o.step=min(o.step,.01); end
 end
+predict=isfield(o,'predict_chains') && o.predict_chains && ~isempty(idx) && ~isempty(M.F);
+predicted=false;
 step=o.step; count=0; reason='budget';
 % In split mode first update the transformations with an independent
 % line search. Recompute the shared H,S gradient at the accepted state.
@@ -209,19 +215,6 @@ for t=1:o.max_iter
     part='all';
     if o.split_steps, part='shared'; end
     [~,D]=gdnmf_objective(M,X,idx,Y,o.alpha,c,false,false,true,part);
-    if o.balance_gradient
-        policy=[];
-        if transport
-            % Feedback uses the accepted encoder trial only. No readout
-            % improvement or score on an unobserved column enters here.
-            rate=0;
-            if t>1, rate=max(0,recGain(t-1))/steps(t-1); end
-            mixing(t)=o.transport(3)*(1+min(3,o.transport(4)*rate));
-            policy=[o.transport(1) o.transport(2) mixing(t)];
-        end
-        [D.H,diagnostics(t,:)]=gdnmf_code_direction(M,c,D.H,idx,policy,pool);
-    end
-    D.H=direction(M.H,D.H);
     if ~strcmp(o.branch,'shallow'), D.S=direction(M.S,D.S); end
     if ~o.split_steps, D=chain_direction(M,D,o); end
     if o.balance_gradient && ~isempty(M.F) && ~isempty(idx)
@@ -236,6 +229,38 @@ for t=1:o.max_iter
             for j=1:numel(D.R), D.R{j}=radii(3)*D.R{j}; end
         end
     end
+    if o.balance_gradient
+        policy=[];
+        if transport
+            % Feedback uses the accepted encoder trial only. No readout
+            % improvement or score on an unobserved column enters here.
+            rate=0;
+            if t>1, rate=max(0,recGain(t-1))/steps(t-1); end
+            mixing(t)=o.transport(3)*(1+min(3,o.transport(4)*rate));
+            policy=[o.transport(1) o.transport(2) mixing(t)];
+        end
+        used=false;
+        if predict && t==1
+            % The pilot uses a fixed initial radius. Scheduled replays and
+            % backtracking change only the accepted joint displacement.
+            P=chain_trial(M,D,o.step,o);
+            P.S=max(0,M.S-o.step*D.S);
+            [pilot,dp,cp]=gdnmf_objective(P,X,idx,Y,o.alpha,[],false,false,true,'code');
+            if isfinite(pilot)
+                [z,stats]=gdnmf_code_direction(P,cp,dp.H,idx,policy,pool);
+                slope=dot(z(:),D.H(:));
+                if isfinite(slope) && slope>0
+                    D.H=z; diagnostics(t,:)=stats; used=true;
+                end
+            end
+            P=[]; dp=[]; cp=[]; z=[];
+            predicted=used;
+        end
+        if ~used
+            [D.H,diagnostics(t,:)]=gdnmf_code_direction(M,c,D.H,idx,policy,pool);
+        end
+    end
+    D.H=direction(M.H,D.H);
     % Retain only G1 on a possible full rollback. Split mode needs
     % the accepted chain cache if the shared trial alone is rejected.
     if o.compact
@@ -296,6 +321,7 @@ if nargout>1
     m=struct('params',M,'history',history(1:count+1,:),'steps',steps(1:count), ...
         'stop',reason,'idx',idx,'G1',c.G{1},'init',initialH,'opts',o, ...
         'pretraining',a.opts,'warm',a.warm);
+    if isfield(o,'predict_chains'), m.predicted=predicted && count>0; end
     if o.balance_gradient && transport
         m.mixing=mixing(1:count);
         m.references=numel(idx);
