@@ -9,7 +9,7 @@ if nargin<5, o=gdnmf_paper_config(); end
 validateattributes(X,{'numeric'},{'2d','nonempty','real','finite','nonnegative','nonsparse'});
 [p,n]=size(X);
 for key={'calibrate','safeguard','accurate','flush_readouts','compact','balance_start','split_steps','freeze_left','freeze_right','balance_gradient', ...
-        'fast_products','contract_start','local_only'}
+        'fast_products','contract_start','local_only','row_tangent'}
     if ~isfield(o,key{1}), o.(key{1})=false; end
     validateattributes(o.(key{1}),{'logical'},{'scalar'});
 end
@@ -26,6 +26,17 @@ side=.5; cap=.08;
 if isfield(o,'transfer_scale')
     validateattributes(o.transfer_scale,{'numeric'},{'scalar','finite','real','positive'});
     assert(o.balance_gradient,'Transfer requires balanced directions.');
+end
+joint=isfield(o,'radii');
+if joint
+    assert(o.balance_gradient,'Relative radii require balanced joint steps.');
+    validateattributes(o.radii,{'numeric'},{'real','vector','numel',3,'positive','finite'});
+    validateattributes(o.step_cap,{'numeric'},{'real','scalar','positive','finite'});
+    validateattributes(o.rec_growth,{'numeric'},{'real','scalar','nonnegative','finite'});
+end
+if isfield(o,'schedule')
+    validateattributes(o.schedule,{'numeric'},{'vector','real','finite','positive','numel',o.max_iter});
+    assert(joint,'Schedule replay requires joint steps.');
 end
 if isfield(o,'head_steps')
     validateattributes(o.head_steps,{'numeric'},{'scalar','positive','integer','finite'});
@@ -77,6 +88,12 @@ if o.local_only, M.local_only=true; end
 if isfield(o,'transfer_scale') && ~isempty(idx)
     M.transfer_scale=o.transfer_scale;
     side=.1; cap=o.step;
+end
+if o.row_tangent, M.row_tangent=true; end
+radii=[side side side];
+if joint && ~isempty(idx)
+    radii=o.radii; cap=o.step_cap;
+    assert(o.step<=cap,'Initial step exceeds the configured cap.');
 end
 if o.contract_start
     M.H=gdnmf_contract_start(X,M.H);
@@ -133,6 +150,7 @@ history(1,:)=[f c.reconstruction c.supervision];
 encoder=zeros(o.max_iter,1);
 if o.balance_gradient
     diagnostics=zeros(o.max_iter,3);
+    if joint, recGain=zeros(o.max_iter,1); end
     if isempty(idx), o.step=min(o.step,.01); end
 end
 step=o.step; count=0; reason='budget';
@@ -144,6 +162,7 @@ canMove=o.split_steps && ~strcmp(o.branch,'shallow') && ...
     (~o.freeze_left || (~o.freeze_right && ~isempty(M.R)));
 for t=1:o.max_iter
     base=f; chain=f;
+    if isfield(o,'schedule'), step=o.schedule(t); end
     if canMove
         [~,D]=gdnmf_objective(M,X,idx,Y,o.alpha,c,false,false,true,'chains');
         D=chain_direction(M,D,o);
@@ -174,13 +193,13 @@ for t=1:o.max_iter
     if o.balance_gradient && ~isempty(M.F) && ~isempty(idx)
         % Each factor participates in the same deep product. Keep their
         % individual trust radii smaller than that of the shared code.
-        D.S=side*D.S;
+        D.S=radii(1)*D.S;
         if ~o.freeze_left
-            D.F=side*D.F;
-            for j=1:numel(D.L), D.L{j}=side*D.L{j}; end
+            D.F=radii(2)*D.F;
+            for j=1:numel(D.L), D.L{j}=radii(2)*D.L{j}; end
         end
         if ~o.freeze_right
-            for j=1:numel(D.R), D.R{j}=side*D.R{j}; end
+            for j=1:numel(D.R), D.R{j}=radii(3)*D.R{j}; end
         end
     end
     % Retain only G1 on a possible full rollback. Split mode needs
@@ -206,6 +225,11 @@ for t=1:o.max_iter
         steps(t)=step;
     end
     encoder(t)=g;
+    if joint
+        % Measure the joint trial BEFORE refitting any decoder. A decrease
+        % can support a larger next proposal. It never bypasses backtracking.
+        recGain(t)=(history(t,2)-next.reconstruction)/max(history(t,2),eps);
+    end
     if o.safeguard
         [q,~,after,N]=gdnmf_objective(T,X,idx,Y,o.alpha,next,true,true);
         if isfinite(q) && q<=g, T=N; g=q; next=after; end
@@ -213,7 +237,11 @@ for t=1:o.max_iter
     rel=(base-g)/max(base,eps); M=T; c=next; f=g;
     count=t; history(t+1,:)=[f c.reconstruction c.supervision];
     if rel<o.tol, reason='tolerance'; break; end
-    step=min(cap,step*1.2);
+    if joint && ~isempty(idx)
+        step=min(cap,step*(1+o.rec_growth*max(0,recGain(t))));
+    else
+        step=min(cap,step*1.2);
+    end
 end
 H=M.H;
 if nargout>1
@@ -224,6 +252,7 @@ if nargout>1
     m=struct('params',M,'history',history(1:count+1,:),'steps',steps(1:count), ...
         'stop',reason,'idx',idx,'G1',c.G{1},'init',initialH,'opts',o, ...
         'pretraining',a.opts,'warm',a.warm);
+    if joint, m.encoder_rec_gain=recGain(1:count); end
     if o.balance_gradient, m.gradient_stats=diagnostics(1:count,:); end
     if o.split_steps
         m.chain_loss=chainLoss(1:count); m.chain_steps=chainSteps(1:count);

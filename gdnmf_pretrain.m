@@ -15,6 +15,9 @@ end
 if isfield(o,'fast_products')
     validateattributes(o.fast_products,{'logical'},{'scalar'});
 end
+if isfield(o,'gram_checks')
+    validateattributes(o.gram_checks,{'logical'},{'scalar'});
+end
 compress=false;
 if isfield(o,'root_warmup')
     validateattributes(o.root_warmup,{'logical'},{'scalar'});
@@ -78,11 +81,27 @@ if compress
     end
     [F,B,a.warmup_trace]=factor(Z,k,o,Bseed);
     clear Z
-    before=double(norm(X-F*B,'fro'))^2;
     tiny=cast(eps,class(X));
-    V=F.*((X*B')./(F*(B*B')+tiny));
-    C=B.*((V'*X)./((V'*V)*B+tiny));
-    after=double(norm(X-V*C,'fro'))^2;
+    if isfield(o,'gram_checks') && o.gram_checks
+        % Reuse the products from the MU step for both trial losses.
+        energy=sqenergy(X);
+        cross=X*B'; fit=F*(B*B');
+        before=energy+inner(F,fit)-2*inner(F,cross);
+        V=F.*(cross./(fit+tiny));
+        cross=V'*X; D=V'*V;
+        C=B.*(cross./(D*B+tiny));
+        after=energy+inner(D,C*C')-2*inner(C,cross);
+        if ambiguous(before,after,energy,class(X))
+            before=double(norm(X-F*B,'fro'))^2;
+            after=double(norm(X-V*C,'fro'))^2;
+        end
+        clear cross fit
+    else
+        before=double(norm(X-F*B,'fro'))^2;
+        V=F.*((X*B')./(F*(B*B')+tiny));
+        C=B.*((V'*X)./((V'*V)*B+tiny));
+        after=double(norm(X-V*C,'fro'))^2;
+    end
     if isfinite(after) && after<=before
         F=V; B=C; a.trace{1}=after;
     else
@@ -173,11 +192,19 @@ function [W,H,trace]=projected(A,W,H,o)
 % Score each full sweep on the unregularized subproblem and reject
 % increases. The identity bridge is still handled by the caller.
 trace=zeros(o.pre_iter,1); count=0;
-energy=sum(double(A(:)).^2);
 gram=H*H';
-last=double(norm(A-W*H,'fro'))^2;
+checks=isfield(o,'gram_checks') && o.gram_checks;
+if checks
+    energy=sqenergy(A);
+    cross=A*H';
+    last=energy+inner(W,W*gram)-2*inner(W,cross);
+else
+    energy=sum(double(A(:)).^2);
+    last=double(norm(A-W*H,'fro'))^2;
+end
 for t=1:o.pre_iter
-    V=solve_rows(A*H',gram,o.damping);
+    if ~checks || t>1, cross=A*H'; end
+    V=solve_rows(cross,gram,o.damping);
     scale=sqrt(sum(V.^2,1)); scale(scale==0)=1;
     V=bsxfun(@rdivide,V,scale);
     cross=V'*A; D=V'*V;
@@ -188,6 +215,9 @@ for t=1:o.pre_iter
     end
     G=B*B';
     loss=energy+dot(double(G(:)),double(D(:)))-2*dot(double(cross(:)),double(B(:)));
+    if t==1 && checks && ambiguous(last,loss,energy,class(A))
+        last=double(norm(A-W*H,'fro'))^2;
+    end
     if loss<sqrt(eps(class(A)))*energy || abs(loss-last)<sqrt(eps(class(A)))*energy
         % Near cancellation, compare explicit residuals in the same precision.
         loss=double(norm(A-V*B,'fro'))^2;
@@ -220,4 +250,20 @@ end
 gain=zeros(size(num),class(num));
 use=den>0; gain(use)=num(use)./den(use);
 P=bsxfun(@times,P,gain);
+end
+
+function value=sqenergy(A)
+x=double(A(:));
+value=dot(x,x);
+end
+
+function v=inner(A,B)
+v=dot(double(A(:)),double(B(:)));
+end
+
+function flag=ambiguous(before,after,energy,precision)
+% Fall back near cancellation, non-finiteness, or a close decision.
+tol=sqrt(eps(precision));
+flag=~isfinite(before+after) || min(before,after)<=tol*energy || ...
+    abs(before-after)<=tol*max([energy before after]);
 end

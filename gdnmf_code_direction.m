@@ -28,6 +28,12 @@ if isempty(idx)
 end
 % Suppress the common component while retaining some radial motion.
 proposal=bsxfun(@minus,rec,.98*mean(rec,1));
+% Project the reconstruction proposal tangent to the row spheres.
+% This limits first-order changes in the energy of each latent direction.
+if isfield(M,'row_tangent') && M.row_tangent
+    gain=sum(proposal.*H,2)./max(sum(H.^2,2),1e-12);
+    proposal=proposal-bsxfun(@times,H,gain);
+end
 if supNorm>0
     % Both variants use only the observed derivative and current H.
     % local_only is a matched control with no cross-sample transfer.

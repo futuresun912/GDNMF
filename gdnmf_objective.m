@@ -161,16 +161,27 @@ if deep, numU=Y*G'; end
 if linear, numV=Y*H'; end
 % More label-only sweeps can be done without another product with X.
 if isfield(M,'head_steps'), iters=M.head_steps; end
+% Cache each unchanged half-prediction across the U and V updates.
+% The fresh U still enters the V update within the same sweep.
+if deep && linear, predU=M.U*G; end
 for t=1:iters
     if deep
-        pred=M.U*G;
-        if linear, pred=pred+M.V*H; end
+        if linear
+            predV=M.V*H;
+            pred=predU+predV;
+        else
+            pred=M.U*G;
+        end
         M.U=M.U.*(numU./(pred*G'+tiny));
         if flush, M.U(M.U<floorValue)=0; end
     end
     if linear
-        pred=M.V*H;
-        if deep, pred=pred+M.U*G; end
+        if deep
+            predU=M.U*G;
+            pred=predV+predU;
+        else
+            pred=M.V*H;
+        end
         M.V=M.V.*(numV./(pred*H'+tiny));
         if flush, M.V(M.V<floorValue)=0; end
     end

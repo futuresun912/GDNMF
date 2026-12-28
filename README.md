@@ -4,6 +4,93 @@ MATLAB / GNU Octave implementation of **Generalized Discriminative Deep Non-Nega
 
 [Paper](https://ijcai.org/proceedings/2023/0499.pdf) · [DOI](https://doi.org/10.24963/ijcai.2023/499) · [Original implementation and supplement](https://github.com/Gabrielx0098/GD2NMF/tree/36c52295572d95959acab2271d5b31e1c63c833a)
 
+## V11 · Joint steps and matched ablations
+
+The V11 solver uses the two nonlinear chains and the shallow branch of the paper. It retains V10 nonnegative random initialization, squared activations, the losses in Eqs. (7) and (10), observed-label gradients, and the final H for clustering. Pretraining and optimization differ from the released algorithm. For the earlier paper-oriented settings see `gdnmf_paper_config()`.
+
+### Quick start
+
+Prepare Yale with `python3 experiments/prepare_data.py --only Y`. Columns are samples. Only the labels at the observed indices J enter semi-supervised training. Both variants below reuse a label-free cache.
+
+```matlab
+addpath experiments
+load data/Y.mat
+K = 15;
+seed = 221;
+rng(151000+seed,'twister')
+order = randperm(size(X,2));
+J = order(1:ceil(.1*size(X,2)));
+o = gdnmf_v11_config(X,K);
+o.seed = 161000+seed;
+a = gdnmf_pretrain(X,o);
+[H,m] = gdnmf_paper(X,J,y(J),K,o,a);
+[Hu,mu] = gdnmf_paper(X,[],[],K,o,a);
+scores = gdnmf_evaluate(H,y,K,10,171000+seed,J,96)
+```
+
+For a two-sweep budget, use `gdnmf_v11_config(X,K,'short')` and the same seed. Every experiment uses the same initialization as the three-sweep solver for that seed.
+
+### Results on the public datasets
+
+| Dataset | GDNMF ACC | NMI | Purity | GD²NMF ACC | NMI | Purity |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| COIL20 | 0.6611 | 0.7746 | 0.6831 | 0.8616 | 0.8871 | 0.8710 |
+| ARface | 0.6491 | 0.8305 | 0.6761 | 0.6814 | 0.8493 | 0.7089 |
+| CMUPIE | 0.9546 | 0.9835 | 0.9601 | 0.9602 | 0.9880 | 0.9666 |
+| Yale | 0.4941 | 0.5472 | 0.5107 | 0.5233 | 0.5717 | 0.5359 |
+| Caltech101-20 | 0.4565 | 0.5175 | 0.7008 | 0.6054 | 0.5926 | 0.7763 |
+
+Over six random seeds, 30/30 mean scores reached the corresponding GDNMF or GD²NMF value in Table 2, versus 30/30 for V10 on these masks. The short profile reached 30/30. For the full V11 solver, the per-seed count was 177/180. These are point comparisons on public versions of the datasets. The experiment does not rerun competing methods.
+
+The complete semi-supervised fit beat both matched one-side freeze controls on ACC in 12/30 trials and on training loss in 30/30. It exceeded both one-sided **depth** variants on mean ACC for 2/5 datasets. At equal accepted steps, the corresponding win counts were 7/30 for ACC and 30/30 for loss.
+
+Across datasets, mean semi-supervised ACC rose from 0.7056 to 0.7264. The short solver achieved 0.6951. The unsupervised scores were unchanged. The full solver had lower hidden-entry RMSE than V10 on 30/30 masks and beat both single-side freezes on 27/30. These controls support a reconstruction benefit. The independent clustering advantage is inconsistent.
+
+### How the solver works
+
+The supervised solver normalizes each projected gradient relative to the current factor norm. The three entries in `o.radii` scale S, each left factor (F and L), and each right transform (R), relative to the H step. The following empirical rules were developed on these five datasets. The first applicable row wins. The V10 settings for initialization and supervision still apply.
+
+| Input | Initial H step | Cap | S | F and L | R | Growth coefficient |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| More than 20% zeros | .25 | .25 | .05 | .12 | .16 | 0 |
+| More features than samples | .10 | .10 | .20 | .20 | .20 | 0 |
+| V9 row-scaled warm-up | .20 | .60 | .05 | .10 | .14 | 20 |
+| Remaining inputs | .05 | .20 | .15 | .30 | .30 | 35 |
+
+- **Feedback from reconstruction.** Measure the fractional drop g in reconstruction loss after a joint trial, before refitting readouts. With growth coefficient c, the next proposed step is min(cap, accepted step × (1 + c × max(0,g))). The full masked loss must still pass backtracking, followed by a separate readout descent check. A reconstruction increase is possible when supervision improves. The solver records `m.encoder_rec_gain` and `m.steps`.
+- **Tall inputs.** For the second row, remove from the reconstruction proposal for each row of H the component parallel to that row. This limits changes in row energy to first order before mixing in the supervised direction and projecting. The final code is never normalized for evaluation.
+- **Efficiency.** For dense inputs with at least as many samples as features, reuse cross-products and Gram matrices for initial residual checks. Recompute direct residuals near cancellation or a close decision. Reuse unchanged halves of the label prediction between U and V updates. The unsupervised path keeps the V10 update rule. Floating-point differences across BLAS builds may affect the trajectory.
+
+### Interpreting the controls
+
+| Block | Study |
+| --- | --- |
+| control | V10 on identical splits, including all four freeze settings, two shorter chains and the unsupervised model |
+| joint | V11, raw and adjusted starting representations, unsupervised and shuffled-label controls |
+| factor | Replicate the full fit, freeze one side or both, then shorten each chain separately |
+| uniform | Give all transformations and S the same relative radius, matching the sum of squared radii of the two-layer joint proposal before projection |
+| sync | Impose an identical sequence of accepted steps across the four freeze settings |
+| short | Stop after two sweeps, with exact prefix checks in the summary |
+
+All four freeze settings train S, H and the readouts. Freezing the left side fixes F and L. Freezing the right fixes R. Shortening a chain changes the architecture and can also change the code width. A strict win over both single-side controls requires two positive paired differences. In the synchronized diagnostic the full fit proposes a schedule. Every variant can shorten a step through the original backtracking rule. Replay the minimum accepted sequence until all variants agree. The extra diagnostic fits are excluded from solver timing. The same procedure on row-mean-imputed matrices uses only the imputed input and observed labels to choose steps. Hidden entries are reserved for scoring.
+
+### Reproduce V11
+
+Use Python 3 with NumPy and SciPy for data preparation and the standard library for aggregation. A smoke test is `v11_suite('Y','data','smoke',221,'joint')`. The two versions share evaluation and diagnostic helpers. The last argument 11 in the commands selects V11.
+
+```sh
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+python3 experiments/prepare_data.py
+octave-cli -qf --eval "addpath experiments; test_v10; test_v11"
+python3 experiments/test_v11_summary.py
+octave-cli -qf --eval "addpath experiments; run_v11('data','v11_runs')"
+octave-cli -qf --eval "addpath experiments; for d={'Y','O','AR','C','P27'}, v10_holdout(d{1},'data','held',221:226,'joint',11); v10_holdout(d{1},'data','held10',221:226,'control',11); v10_holdout(d{1},'data','held_sync',221:226,'sync',11); v10_timing(d{1},'data','timing',221:226,11); end"
+octave-cli -qf --eval "addpath experiments; v10_structure('data','structure',221:226,11)"
+python3 experiments/v11_summary.py v11_runs --held held --control-held held10 --sync-held held_sync --structure structure --timing timing --out v11_results
+```
+
+Table 2 scores average every k-means++ start and then every seed. The training mask uses the first ceiling of 10% of a random permutation. Labels outside that mask are used for scoring. The CMUPIE subsets use class identities for dataset construction. `free_acc` rematches clusters on the remaining columns and `head_acc` measures direct classification there. The tests are transductive. The published inputs and masks cannot be verified exactly. These data were used in development, and new random seeds measure repeatability on the same samples. CPU measurements alternate versions after warm-up, include one pretraining per standalone fit, and exclude loading and clustering. GNU Octave 9.4.0 with single-thread OpenBLAS was used for validation. MATLAB remains untested.
+
 ## V10 · Random initialization and joint decoder refinement
 
 Use `gdnmf_v10_config(X,K)` for the experimental solver. It preserves the two factor chains, square activation, reconstruction and masked supervision in Eqs. (7) and (10). It changes the starting factors, search directions, steps and decoder update. For the paper-oriented optimization path use `gdnmf_paper_config()`. All earlier profiles remain available.
