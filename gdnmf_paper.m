@@ -8,7 +8,7 @@ function [H,m]=gdnmf_paper(X,idx,labels,K,o,a)
 if nargin<5, o=gdnmf_paper_config(); end
 validateattributes(X,{'numeric'},{'2d','nonempty','real','finite','nonnegative','nonsparse'});
 [p,n]=size(X);
-for key={'calibrate','safeguard','accurate'}
+for key={'calibrate','safeguard','accurate','flush_readouts'}
     if ~isfield(o,key{1}), o.(key{1})=false; end
     validateattributes(o.(key{1}),{'logical'},{'scalar'});
 end
@@ -61,6 +61,7 @@ if ~strcmp(o.branch,'shallow')
 end
 if o.readout_steps>1, M.readout_steps=o.readout_steps; end
 if o.accurate, M.accurate=true; end
+if o.flush_readouts, M.flush_readouts=true; end
 if o.safeguard, M.reuse=true; end
 if o.calibrate
     M=gdnmf_calibrate(M,X,idx,Y);

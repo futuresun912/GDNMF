@@ -72,6 +72,20 @@ The output includes per-fit means, Table 2 deltas, signed paired differences, ti
 
 The optional feature seed uses dataset-specific transforms developed on these benchmarks. Compare the initial and pretrained codes before attributing gains to the learned layers. Repeated masks test sensitivity on the same public feature matrices. Original data fingerprints and evaluation conventions remain uncertain, as detailed below.
 
+### Additional checks
+
+The following commands run a longer random-start control, a separate 20-seed COIL20 check and a paired CPU benchmark.
+
+```sh
+octave-cli -qf --eval "addpath experiments; for d={'Y','O','AR','C','P27'}, check_default(d{1}); end; coil_stability"
+python3 experiments/v6_extra.py v6_checks
+octave-cli -qf --eval "addpath experiments; time_readouts('data','readouts.csv',3,64)"
+```
+
+- `check_default` uses the two-layer prefixes of the random five-layer pretraining cache from the V5 paper suite, seed 1. The caps are 300 pretraining and 300 refinement steps. No feature initializer is used. Prefix sharing changes the random draws relative to a standalone two-layer pretrain.
+- `coil_stability` repeats the warm fast profile on COIL20 with seeds 31–50. It scores the initial representation, unsupervised fit and supervised fit with paired clustering starts. Keep these results separate from the five-dataset experiments.
+- `o.flush_readouts = true` optionally sets positive subnormal values of W, U and V to zero after multiplicative updates. It leaves CPU settings unchanged. The default is false. Multiplicative updates cannot revive a zero entry, so a run can change numerically. Measure the tradeoff on your own hardware. `time_readouts` uses fixed-step unsupervised COIL20 fits and records relative errors, subnormal counts and raw cluster disagreements.
+
 ## V5 · Original two-stage comparison
 
 Use **V5** for the two-stage algorithm in Sections 4 and 5. The default `gdnmf_paper` uses random NMF initialization, separate layer widths, the square activation, and the actual final code for clustering. The optional feature initialization and the earlier versions below are separate experiments.

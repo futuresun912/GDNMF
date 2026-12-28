@@ -6,6 +6,9 @@ function o=gdnmf_v6_config(profile,X,K)
 % output can represent K coordinates, when such a decay exists.
 if nargin<1, profile='paper'; end
 o=gdnmf_paper_config(); o.readout_steps=1;
+% Set true to zero subnormal entries after each W/U/V update. This can
+% speed up long runs on some CPUs and can change the optimization path.
+o.flush_readouts=false;
 o.calibrate=true; o.safeguard=true; o.accurate=true;
 switch profile
 case 'paper'

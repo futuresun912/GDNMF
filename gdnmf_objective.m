@@ -108,6 +108,9 @@ function M=multiply(M,c,X,idx,Y,alpha)
 % W denominator is evaluated through narrow Gram products.
 deep=~strcmp(M.branch,'shallow'); linear=~strcmp(M.branch,'deep');
 H=M.H; G=c.G{1}; tiny=cast(eps,class(X));
+% Optional local underflow treatment. No changes to global FP settings.
+flush=isfield(M,'flush_readouts') && M.flush_readouts;
+floorValue=realmin(class(X));
 iters=1;
 if isfield(M,'readout_steps'), iters=M.readout_steps; end
 if linear
@@ -117,6 +120,7 @@ if linear
         D=M.W*gram;
         if deep, D=D+fixed; end
         M.W=M.W.*(num./(D+tiny));
+        if flush, M.W(M.W<floorValue)=0; end
     end
 end
 if isempty(idx) || alpha==0, return; end
@@ -128,11 +132,13 @@ for t=1:iters
         pred=M.U*G;
         if linear, pred=pred+M.V*H; end
         M.U=M.U.*(numU./(pred*G'+tiny));
+        if flush, M.U(M.U<floorValue)=0; end
     end
     if linear
         pred=M.V*H;
         if deep, pred=pred+M.U*G; end
         M.V=M.V.*(numV./(pred*H'+tiny));
+        if flush, M.V(M.V<floorValue)=0; end
     end
 end
 end
