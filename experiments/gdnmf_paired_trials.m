@@ -1,9 +1,12 @@
 function gdnmf_paired_trials(id,X,y,K,o,out,seeds,block,names)
-%GDNMF_PAIRED_TRIALS Shared V10–V14 evaluator, with one cache per seed.
+%GDNMF_PAIRED_TRIALS Shared V10–V15 evaluator, with one cache per seed.
 % Call through the version-specific suite to set the study protocol and RNG guard.
-n=numel(y); setup=0;
-damping=o.damping;
-sync=any(strcmp(block,{'sync','sync11','sync12','sync13','sync_parallel'}));
+% A cell array of blocks on the same options shares only the verified
+% pretraining cache. Each reported time charges it once. Each block
+% resets its solver state and RNG-seeded clustering calls independently.
+if ~iscell(block), block={block}; names={names}; end
+assert(numel(names)==numel(block) && numel(unique(block))==numel(block));
+n=numel(y);
 for seed=seeds
     rng(151000+seed,'twister'); perm=randperm(n); q=ceil(.1*n);
     J=perm(1:q); T=perm(q+1:end);
@@ -21,6 +24,15 @@ for seed=seeds
         assert(isempty(a.trace{1}) || a.trace{1}(1)<=a.linear_initial);
         total=total+numel(a.warmup_trace);
     end
+    for z=1:numel(block)
+        run_block(id,X,y,K,o,out,seed,block{z},names{z},a,pre,preCPU,total,J,T,order);
+    end
+end
+end
+
+function run_block(id,X,y,K,o,out,seed,block,names,a,pre,preCPU,total,J,T,order)
+    n=numel(y); setup=0; damping=o.damping;
+    sync=any(strcmp(block,{'sync','sync11','sync12','sync13','sync_parallel','sync_joint','sync_tangent'}));
     trace=isfield(o,'radii');
     if trace
         path=fullfile(out,'traces');
@@ -69,6 +81,10 @@ for seed=seeds
             case 'steady', b.transport(4)=0;
             case 'plain', b.predict_radius=0;
             case 'parallel', b.predict_chains=false;
+            case 'restart', b=rmfield(b,{'residual_view','residual_logit'});
+            case 'metric', b.recover_step=false;
+            case 'baseline'
+                b=rmfield(b,{'residual_view','residual_logit'}); b.recover_step=false;
             end
             if isempty(replay)
                 ts=cputime; timer=tic;
@@ -132,5 +148,4 @@ for seed=seeds
     end
     if trace, clear tracer; end
     clear file
-end
 end
