@@ -49,6 +49,22 @@ for precision={'double','single'}
     b=o; b.readout_steps=0; invalid=false;
     try, gdnmf_paper(X,J,y,K,b,a); catch, invalid=true; end
     assert(invalid);
+    % A unit branch fixes the denominator near one. The other branch
+    % must stay subnormal in standard arithmetic or vanish with flushing.
+    unit=ones(1,1,precision{1}); sub=realmin(precision{1})/2;
+    small=struct('branch','both','F',unit,'H',unit,'S',unit,'W',sub, ...
+        'U',unit,'V',sub,'L',{{}},'R',{{}});
+    [~,~,~,plain]=gdnmf_objective(small,unit,1,unit,1,[],true,true);
+    assert(plain.W<realmin(precision{1}) && plain.V<realmin(precision{1}));
+    small.flush_readouts=true;
+    [~,~,~,clean]=gdnmf_objective(small,unit,1,unit,1,[],true,true);
+    assert(clean.W==0 && clean.V==0 && clean.U>0);
+    small.U=sub; small.V=unit;
+    [~,~,~,clean]=gdnmf_objective(small,unit,1,unit,1,[],true,true);
+    assert(clean.U==0 && clean.V>0);
+    o.max_iter=5; o.flush_readouts=true;
+    [~,m]=gdnmf_paper(X,J,y,K,o,a);
+    assert(m.params.flush_readouts && all(diff(m.history(:,1))<=0));
 end
 fprintf('V6 tests passed for two-stage descent, repeated MU, labels and 7 architectures.\n');
 end
