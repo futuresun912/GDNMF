@@ -36,13 +36,24 @@ if isfield(M,'row_tangent') && M.row_tangent
     proposal=proposal-bsxfun(@times,H,gain);
 end
 if supNorm>0
-    % Both variants use only the observed derivative and current H.
+    % Supervision enters through the observed derivative only.
     % local_only is a matched control with no cross-sample transfer.
     mix=5;
     if isfield(M,'transfer_scale'), mix=10; end
     if nargin>=5 && ~isempty(policy)
         mix=policy(3);
         Z=H; deep=[]; weight=policy(2);
+        if isfield(M,'predict_radius') && M.predict_radius>0
+            % Only the angular part changes cosine to first order. rec is
+            % the reconstruction derivative through BOTH trained chains
+            % and W. Use a temporary nonnegative probe, never score it.
+            radial=sum(H.*rec,1)./max(sum(H.^2,1),realmin(class(H)));
+            P=rec-bsxfun(@times,H,radial);
+            sizeP=norm(P,'fro');
+            if sizeP>sqrt(eps(class(H)))*stats(1)
+                Z=max(0,H-(M.predict_radius*norm(H,'fro')/sizeP)*P);
+            end
+        end
         if weight>0 && ~strcmp(M.branch,'shallow')
             % diag(A'*A) gives a scale-invariant diagonal metric on G1.
             % No feature-by-sample reconstruction or Gram matrix is needed.
@@ -55,7 +66,8 @@ if supNorm>0
             Z=bsxfun(@minus,Z,mean(Z,2));
             if weight>0, deep=bsxfun(@minus,deep,mean(deep,2)); end
         end
-        delta=gdnmf_transfer(Z,idx,v,policy(1),256,deep,weight,pool);
+        stream=isfield(M,'stream_transfer') && M.stream_transfer;
+        delta=gdnmf_transfer(Z,idx,v,policy(1),256,deep,weight,pool,stream);
     elseif isfield(M,'local_only') && M.local_only
         delta=zeros(size(H),class(H));
         delta(:,idx)=bsxfun(@minus,v,mean(v,1));

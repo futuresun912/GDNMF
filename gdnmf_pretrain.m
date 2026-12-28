@@ -6,6 +6,8 @@ function a=gdnmf_pretrain(X,o,Hseed,Bseed)
 % solves B = S*G1 exactly. right_iter sets the final right sweep budget.
 % V8 damping selects projected least-squares proposals. An optional
 % root_warmup precedes one ordinary MU sweep on the original data.
+% Optional stream_pretrain reuses the projected-ray gain for the loss.
+% Factors use the same solves. Loss traces can differ by rounding.
 if nargin<2, o=gdnmf_paper_config(); end
 if nargin<3, Hseed=[]; end
 if nargin<4, Bseed=[]; end
@@ -14,6 +16,10 @@ if isfield(o,'momentum')
 end
 if isfield(o,'fast_products')
     validateattributes(o.fast_products,{'logical'},{'scalar'});
+end
+if isfield(o,'stream_pretrain')
+    validateattributes(o.stream_pretrain,{'logical'},{'scalar'});
+    assert(~o.stream_pretrain || isfield(o,'damping'),'Streamed losses require damped proposals.');
 end
 if isfield(o,'gram_checks')
     validateattributes(o.gram_checks,{'logical'},{'scalar'});
@@ -193,6 +199,8 @@ function [W,H,trace]=projected(A,W,H,o)
 % increases. The identity bridge is still handled by the caller.
 trace=zeros(o.pre_iter,1); count=0;
 gram=H*H';
+stream=isfield(o,'stream_pretrain') && o.stream_pretrain;
+previousRay=false;
 checks=isfield(o,'gram_checks') && o.gram_checks;
 if checks
     energy=sqenergy(A);
@@ -204,17 +212,33 @@ else
 end
 for t=1:o.pre_iter
     if ~checks || t>1, cross=A*H'; end
-    V=solve_rows(cross,gram,o.damping);
+    V=solve_rows(cross,gram,o.damping,false,stream);
     scale=sqrt(sum(V.^2,1)); scale(scale==0)=1;
     V=bsxfun(@rdivide,V,scale);
     cross=V'*A; D=V'*V;
     if isfield(o,'fast_products') && o.fast_products
-        B=solve_rows(cross,D,o.damping,true);
+        [B,ray]=solve_rows(cross,D,o.damping,true,stream);
     else
-        B=solve_rows(cross',D,o.damping)';
+        [B,ray]=solve_rows(cross',D,o.damping,false,stream); B=B';
     end
-    G=B*B';
-    loss=energy+dot(double(G(:)),double(D(:)))-2*dot(double(cross(:)),double(B(:)));
+    if stream
+        % Each projected column minimizes its error along a nonnegative
+        % ray. For gain g = num/den its contribution is -g*num. Reuse
+        % this scalar reduction and re-evaluate any close decision.
+        loss=energy-ray;
+    end
+    % Preserve the usual Gram checks near cancellation, rejection or
+    % early stopping. Refresh the previous loss too if it used a ray.
+    check=~stream || ambiguous(last,loss,energy,class(A)) || ...
+        abs((last-loss)-o.pre_tol*last)<=sqrt(eps(class(A)))*energy;
+    if check || t<o.pre_iter, G=B*B'; end
+    if check
+        if previousRay
+            last=energy+inner(gram,W'*W)-2*inner(W'*A,H);
+            trace(t-1)=last;
+        end
+        loss=energy+dot(double(G(:)),double(D(:)))-2*dot(double(cross(:)),double(B(:)));
+    end
     if t==1 && checks && ambiguous(last,loss,energy,class(A))
         last=double(norm(A-W*H,'fro'))^2;
     end
@@ -223,20 +247,22 @@ for t=1:o.pre_iter
         loss=double(norm(A-V*B,'fro'))^2;
     end
     if ~isfinite(loss) || loss>last || (energy>0 && ~any(B(:))), break; end
-    W=V; H=B; gram=G; count=t; trace(t)=loss;
+    previousRay=~check;
+    W=V; H=B; count=t; trace(t)=loss;
+    if t<o.pre_iter, gram=G; end
     if last-loss<o.pre_tol*last, break; end
     last=loss;
 end
 trace=trace(1:count);
 end
 
-function P=solve_rows(C,G,damping,columns)
+function [P,ray]=solve_rows(C,G,damping,columns,stream)
 % Project a damped least-squares proposal onto the nonnegative orthant,
 % then minimize the original row residual along each projected ray.
 D=G; ii=1:size(G,1)+1:numel(G);
 lambda=max(realmin(class(G)),damping*mean(G(ii)));
 D(ii)=G(ii)+lambda;
-if nargin>3 && columns
+if columns
     % Solve the transposed problem in its native column layout. This
     % avoids four large transposes. Floating-point association can differ.
     P=max(0,D\C);
@@ -250,6 +276,10 @@ end
 gain=zeros(size(num),class(num));
 use=den>0; gain(use)=num(use)./den(use);
 P=bsxfun(@times,P,gain);
+ray=[];
+if stream && nargout>1
+    ray=dot(double(gain(:)),double(num(:)));
+end
 end
 
 function value=sqenergy(A)

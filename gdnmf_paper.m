@@ -9,7 +9,7 @@ if nargin<5, o=gdnmf_paper_config(); end
 validateattributes(X,{'numeric'},{'2d','nonempty','real','finite','nonnegative','nonsparse'});
 [p,n]=size(X);
 for key={'calibrate','safeguard','accurate','flush_readouts','compact','balance_start','split_steps','freeze_left','freeze_right','balance_gradient', ...
-        'fast_products','contract_start','local_only','row_tangent'}
+        'fast_products','contract_start','local_only','row_tangent','stream_fit','stream_transfer'}
     if ~isfield(o,key{1}), o.(key{1})=false; end
     validateattributes(o.(key{1}),{'logical'},{'scalar'});
 end
@@ -38,6 +38,10 @@ if isfield(o,'transport')
     assert(joint && ~o.local_only,'Transport requires joint updates and nonlocal gradients.');
     validateattributes(o.transport,{'numeric'},{'vector','real','finite','numel',4,'nonnegative'});
     assert(o.transport(1)>0 && o.transport(2)<=1 && o.transport(3)>0,'Invalid transport parameters.');
+end
+if isfield(o,'predict_radius')
+    validateattributes(o.predict_radius,{'numeric'},{'real','scalar','finite','>=',0,'<=',1});
+    assert(isfield(o,'transport'),'Prediction requires cosine transport.');
 end
 if isfield(o,'schedule')
     validateattributes(o.schedule,{'numeric'},{'vector','real','finite','positive','numel',o.max_iter});
@@ -100,6 +104,8 @@ if isfield(o,'transfer_scale') && ~isempty(idx)
     side=.1; cap=o.step;
 end
 if o.row_tangent, M.row_tangent=true; end
+if o.stream_transfer, M.stream_transfer=true; end
+if isfield(o,'predict_radius'), M.predict_radius=o.predict_radius; end
 radii=[side side side];
 if joint && ~isempty(idx)
     radii=o.radii; cap=o.step_cap;
@@ -130,8 +136,15 @@ if o.compact, M.compact=true; end
 if o.flush_readouts, M.flush_readouts=true; end
 if o.safeguard, M.reuse=true; end
 start=[];
+stream=o.stream_fit;
+% Use only on safeguarded, joint HALS trials. The initial and final
+% residuals, and every differentiable cache, remain explicit.
+trialPart='all';
+if stream && o.safeguard && o.hals>0 && o.accurate && ~o.split_steps && strcmp(o.branch,'both')
+    trialPart='trial';
+end
 if o.calibrate
-    if isfield(o,'fast_products') && o.fast_products
+    if stream || (isfield(o,'fast_products') && o.fast_products)
         [M,start]=gdnmf_calibrate(M,X,idx,Y);
     else
         M=gdnmf_calibrate(M,X,idx,Y);
@@ -234,7 +247,11 @@ for t=1:o.max_iter
         T=M; T.H=max(0,M.H-step*D.H);
         if ~strcmp(o.branch,'shallow'), T.S=max(0,M.S-step*D.S); end
         if ~o.split_steps, T=chain_trial(T,D,step,o); end
-        [g,~,next,T]=gdnmf_objective(T,X,idx,Y,o.alpha,[],true,~o.safeguard);
+        [g,~,next,T]=gdnmf_objective(T,X,idx,Y,o.alpha,[],true,~o.safeguard,false,trialPart);
+        if isfield(next,'margin') && abs(g-chain)<=next.margin
+            % Resolve close comparisons by forming the actual residual.
+            [g,~,next]=gdnmf_objective(T,X,idx,Y,o.alpha,next,true,false,false,'resolve');
+        end
         if isfinite(g) && g<=chain, accepted=true; break; end
         if o.compact, next=[]; end
         step=step/2;
@@ -253,6 +270,12 @@ for t=1:o.max_iter
     end
     if o.safeguard
         [q,~,after,N]=gdnmf_objective(T,X,idx,Y,o.alpha,next,true,true);
+        if isfield(next,'margin') && (~isfinite(q) || q>=g-next.margin)
+            % A rejected readout needs the original encoder gradient cache.
+            [g,~,next]=gdnmf_objective(T,X,idx,Y,o.alpha,next,true,false,false,'resolve');
+            encoder(t)=g;
+            if joint, recGain(t)=(history(t,2)-next.reconstruction)/max(history(t,2),eps); end
+        end
         if isfinite(q) && q<=g, T=N; g=q; next=after; end
     end
     rel=(base-g)/max(base,eps); M=T; c=next; f=g;

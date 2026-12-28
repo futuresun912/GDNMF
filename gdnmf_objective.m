@@ -8,23 +8,37 @@ function [loss,d,cache,M] = gdnmf_objective(M,X,idx,Y,alpha,cache,forwardOnly,up
 % encoderOnly skips unused W,U,V gradients in a projected encoder sweep.
 % The split solver requests only chain or shared (H,S) derivatives.
 % Unrequested blocks must not be used by the caller.
+% 'trial' defers the full residual of joint HALS proposals. The returned
+% compact cache is only for an immediately subsequent readout update or
+% 'resolve' call. Never differentiate an unresolved trial.
 if nargin<10, part='all'; end
 if nargin<9, encoderOnly=false; end
 chains=~strcmp(part,'shared'); shared=~strcmp(part,'chains');
 if nargin<8, updateMU=false; end
 if updateMU, assert(nargout==4,'MU requires updated parameters.'); end
 if nargin<6 || isempty(cache)
-    [cache,M]=forward(M,X,idx,Y,alpha,updateMU);
+    trial=strcmp(part,'trial');
+    if trial
+        assert(forwardOnly && ~updateMU && M.reuse && M.accurate && ...
+               M.hals>0 && strcmp(M.branch,'both'),'Invalid HALS trial.');
+    end
+    [cache,M]=forward(M,X,idx,Y,alpha,updateMU,trial);
 elseif isfield(cache,'calibrated')
     assert(~updateMU);
     cache=residuals(M,rmfield(cache,'calibrated'),X,idx,Y,alpha);
+elseif strcmp(part,'resolve')
+    assert(~updateMU && isfield(cache,'margin'));
+    cache=residuals(M,rmfield(cache,'margin'),X,idx,Y,alpha);
 elseif updateMU
     % Reuse only the nonlinear chains of the accepted trial.
     M=multiply(M,cache,X,idx,Y,alpha);
+    if isfield(cache,'gram'), cache=rmfield(cache,{'gram','cross'}); end
+    if isfield(cache,'margin'), cache=rmfield(cache,'margin'); end
     cache=residuals(M,cache,X,idx,Y,alpha);
 end
 loss=cache.loss;
 if nargout<2 || (nargin>=7 && forwardOnly), d=[]; return; end
+assert(~isempty(cache.E),'Resolve the trial before differentiation.');
 d = M;
 E=cache.E; B=cache.B;
 F=cache.F; G=cache.G;
@@ -66,7 +80,7 @@ end
 d.H=b;
 end
 
-function [c,M]=forward(M,X,idx,Y,alpha,updateMU)
+function [c,M]=forward(M,X,idx,Y,alpha,updateMU,trial)
 % Rebuild the two nonlinear chains. No stale first-layer variables.
 nl=numel(M.L); nr=numel(M.R);
 c.F=cell(1,nl+1); c.G=cell(1,nr+1);
@@ -82,10 +96,11 @@ for i=nr:-1:1
 end
 if ~strcmp(M.branch,'shallow'), c.A=c.F{1}*M.S; end
 if updateMU, M=multiply(M,c,X,idx,Y,alpha); end
-c=residuals(M,c,X,idx,Y,alpha);
+c=residuals(M,c,X,idx,Y,alpha,trial);
 end
 
-function c=residuals(M,c,X,idx,Y,alpha)
+function c=residuals(M,c,X,idx,Y,alpha,trial)
+if nargin<7, trial=false; end
 if strcmp(M.branch,'shallow')
     c.E=M.W*M.H-X;
     c.B=M.V*M.H(:,idx)-Y;
@@ -99,13 +114,35 @@ else
     end
     c.B=M.U*c.G{1}(:,idx)-Y;
     if ~strcmp(M.branch,'deep')
-        c.E=c.E+M.W*M.H;
+        if trial
+            c.E=[];
+        else
+            c.E=c.E+M.W*M.H;
+        end
         c.B=c.B+M.V*M.H(:,idx);
     end
 end
 if isfield(M,'accurate') && M.accurate
     compact=isfield(M,'compact') && M.compact;
-    c.reconstruction=.5*squared(c.E,compact);
+    if trial
+        % For D = A*G-X, compute ||D+W*H||^2 without forming W*H.
+        % HALS reuses both products after the proposal passes descent.
+        c.gram=M.H*M.H'; c.cross=-(c.base*M.H');
+        baseNorm=squared(c.base,compact);
+        t=M.W*c.gram-2*c.cross;
+        value=baseNorm+dot(double(M.W(:)),double(t(:)));
+        % Resolve ill-conditioned differences and close descent decisions.
+        margin=64*double(eps(class(X)))*max(1,size(M.H,1))*max(baseNorm,abs(value));
+        if ~isfinite(value) || value<=margin
+            c.E=c.base+M.W*M.H;
+            c.reconstruction=.5*squared(c.E,compact);
+        else
+            c.margin=margin;
+            c.reconstruction=.5*value;
+        end
+    else
+        c.reconstruction=.5*squared(c.E,compact);
+    end
     c.supervision=.5*double(alpha)*squared(c.B,compact);
 else
     c.reconstruction=.5*double(norm(c.E,'fro'))^2;
@@ -128,13 +165,17 @@ if isfield(M,'readout_steps'), iters=M.readout_steps; end
 if linear && isfield(M,'hals') && M.hals>0
     % Cyclic exact coordinate minimization for W with H and the deep
     % product fixed. Reuse AG-X of the accepted trial when available.
-    gram=H*H';
-    if ~deep
-        cross=X*H';
-    elseif isfield(c,'base')
-        cross=-(c.base*H');
+    if isfield(c,'gram')
+        cross=c.cross; gram=c.gram;
     else
-        cross=X*H'-c.A*(G*H');
+        gram=H*H';
+        if ~deep
+            cross=X*H';
+        elseif isfield(c,'base')
+            cross=-(c.base*H');
+        else
+            cross=X*H'-c.A*(G*H');
+        end
     end
     W=M.W;
     for t=1:M.hals
