@@ -1,9 +1,9 @@
 function gdnmf_paired_trials(id,X,y,K,o,out,seeds,block,names)
-%GDNMF_PAIRED_TRIALS Shared V10–V13 evaluator, with one cache per seed.
+%GDNMF_PAIRED_TRIALS Shared V10–V14 evaluator, with one cache per seed.
 % Call through the version-specific suite to set the study protocol and RNG guard.
 n=numel(y); setup=0;
 damping=o.damping;
-sync=any(strcmp(block,{'sync','sync11','sync12'}));
+sync=any(strcmp(block,{'sync','sync11','sync12','sync13','sync_parallel'}));
 for seed=seeds
     rng(151000+seed,'twister'); perm=randperm(n); q=ceil(.1*n);
     J=perm(1:q); T=perm(q+1:end);
@@ -68,6 +68,7 @@ for seed=seeds
             case 'code', b.transport(2)=0;
             case 'steady', b.transport(4)=0;
             case 'plain', b.predict_radius=0;
+            case 'parallel', b.predict_chains=false;
             end
             if isempty(replay)
                 ts=cputime; timer=tic;
