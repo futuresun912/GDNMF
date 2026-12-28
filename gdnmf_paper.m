@@ -8,7 +8,7 @@ function [H,m]=gdnmf_paper(X,idx,labels,K,o,a)
 if nargin<5, o=gdnmf_paper_config(); end
 validateattributes(X,{'numeric'},{'2d','nonempty','real','finite','nonnegative','nonsparse'});
 [p,n]=size(X);
-for key={'calibrate','safeguard','accurate','flush_readouts'}
+for key={'calibrate','safeguard','accurate','flush_readouts','compact','freeze_left','freeze_right'}
     if ~isfield(o,key{1}), o.(key{1})=false; end
     validateattributes(o.(key{1}),{'logical'},{'scalar'});
 end
@@ -61,6 +61,7 @@ if ~strcmp(o.branch,'shallow')
 end
 if o.readout_steps>1, M.readout_steps=o.readout_steps; end
 if o.accurate, M.accurate=true; end
+if o.compact, M.compact=true; end
 if o.flush_readouts, M.flush_readouts=true; end
 if o.safeguard, M.reuse=true; end
 if o.calibrate
@@ -96,16 +97,28 @@ for t=1:o.max_iter
     end
     for j=1:numel(M.L), D.L{j}=direction(M.L{j},D.L{j}); end
     for j=1:numel(M.R), D.R{j}=direction(M.R{j},D.R{j}); end
+    % Only G1 is needed from the old cache if every trial is rejected.
+    % Drop all dense residual references before allocating the next trial.
+    if o.compact
+        c=struct('G',{{c.G{1}}});
+        after=[]; next=[]; N=[];
+    end
     accepted=false;
     for ls=1:24
         T=M; T.H=max(0,M.H-step*D.H);
         if ~strcmp(o.branch,'shallow')
-            T.F=max(0,M.F-step*D.F); T.S=max(0,M.S-step*D.S);
+            if ~o.freeze_left, T.F=max(0,M.F-step*D.F); end
+            T.S=max(0,M.S-step*D.S);
         end
-        for j=1:numel(M.L), T.L{j}=max(0,M.L{j}-step*D.L{j}); end
-        for j=1:numel(M.R), T.R{j}=max(0,M.R{j}-step*D.R{j}); end
+        if ~o.freeze_left
+            for j=1:numel(M.L), T.L{j}=max(0,M.L{j}-step*D.L{j}); end
+        end
+        if ~o.freeze_right
+            for j=1:numel(M.R), T.R{j}=max(0,M.R{j}-step*D.R{j}); end
+        end
         [g,~,next,T]=gdnmf_objective(T,X,idx,Y,o.alpha,[],true,~o.safeguard);
         if isfinite(g) && g<=f, accepted=true; break; end
+        if o.compact, next=[]; end
         step=step/2;
     end
     if ~accepted, reason='line_search'; break; end

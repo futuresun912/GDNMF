@@ -93,8 +93,9 @@ else
     end
 end
 if isfield(M,'accurate') && M.accurate
-    c.reconstruction=.5*squared(c.E);
-    c.supervision=.5*double(alpha)*squared(c.B);
+    compact=isfield(M,'compact') && M.compact;
+    c.reconstruction=.5*squared(c.E,compact);
+    c.supervision=.5*double(alpha)*squared(c.B,compact);
 else
     c.reconstruction=.5*double(norm(c.E,'fro'))^2;
     c.supervision=.5*double(alpha)*double(norm(c.B,'fro'))^2;
@@ -143,7 +144,17 @@ for t=1:iters
 end
 end
 
-function v=squared(A)
+function v=squared(A,compact)
 if isempty(A), v=0; return; end
-x=double(A(:)); v=dot(x,x);
+% Cost of converting all residuals at once can be dominated by memory
+% traffic. Bound the temporary double vector to 512 KiB for large singles.
+if ~compact || ~isa(A,'single') || numel(A)<=65536
+    x=double(A(:)); v=dot(x,x);
+else
+    v=0;
+    for first=1:65536:numel(A)
+        x=double(A(first:min(first+65535,end)));
+        v=v+dot(x,x);
+    end
+end
 end

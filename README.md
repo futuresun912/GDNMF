@@ -4,6 +4,63 @@ MATLAB / GNU Octave implementation of **Generalized Discriminative Deep Non-Nega
 
 [Paper](https://ijcai.org/proceedings/2023/0499.pdf) · [DOI](https://doi.org/10.24963/ijcai.2023/499) · [Original implementation and supplement](https://github.com/Gabrielx0098/GD2NMF/tree/36c52295572d95959acab2271d5b31e1c63c833a)
 
+## V7 · Early initialization and controlled comparisons
+
+The V7 profile keeps the two nonlinear chains, the squared activations, the objectives in Eqs. (7) and (10), and clustering on the trained last-layer code. It changes initialization and the optimization budget. The optional graph is a strong source of clustering information. Always compare the final code with the graph code alone and with random starts before attributing improvements to learning.
+
+### Fit one model
+
+Prepare the public data with `python3 experiments/prepare_data.py --only Y` (NumPy and SciPy). Use a nonnegative matrix with one sample per column and a known cluster count K.
+
+```matlab
+addpath experiments
+load data/Y.mat
+K = max(y);
+rng(151121,'twister')
+p = randperm(size(X,2));
+J = p(1:ceil(.1*numel(p)));
+o = gdnmf_v7_config(X,K);
+o.seed = 161121;
+[a,P] = gdnmf_start(X,K,o,'early');
+[Hu,mu] = gdnmf_paper(X,[],[],K,o,a);
+[H,m] = gdnmf_paper(X,J,y(J),K,o,a);
+scores = gdnmf_evaluate(H,y,K,10,171121,J,96)
+initial_scores = gdnmf_evaluate(P,y,K,10,171121,J,96)
+```
+
+- **Early start.** The same rule for all datasets uses up to 4K principal coordinates, partial whitening (exponent 0.20 on covariance eigenvalues) and a locally scaled neighborhood graph. It retains component-wise stationary vectors before the eigensolve on the remaining subspace. If the number of components exceeds the available width, a deterministic seeded projection compresses the stationary space. The graph uses all feature columns and K. It receives no labels or dataset identifier. Graph construction still needs quadratic work in the number of samples.
+- **First and last factors.** Initialize only the first linear coefficient matrix B from squared entries of P. Row replication with inverse multiplicities preserves distances up to scale after taking the square root. The final right NMF starts randomly. The square intermediate factorization starts at the exact solution `S = I`, `G1 = B`. Refinement updates S. Reuse P only with the same data, column order and initializer settings, via `gdnmf_start(X,K,o,'early',P)`.
+- **Budgets.** The V6 width rule selects the smallest decay in 0.3 to 0.7 (step 0.1) whose two-layer output has at least K rows. Pretraining caps are 4, 0, 4 and 24 MU sweeps. V6 fast uses four blocks of 8. The costs of these blocks differ. V7 retains the fast profile's four projected sweeps, two readout sweeps per accepted step and supervised weight 10. Compact mode frees old residuals during backtracking and accumulates large single-precision squared norms in double chunks.
+- **Other starts.** Use `gdnmf_start(X,K,o,'late')` to seed only the final right factor, or `gdnmf_start(X,K,o,'random')` to omit the graph. For the separate random-start momentum comparison, set `o.pre_iter=40; o.right_iter=40; o.momentum=.8;` before constructing the cache. Extrapolated MU retries a regular update on a loss increase. Rejected trials cost extra work. Zero momentum uses ordinary MU. `gdnmf_paper_config()` retains the earlier paper settings.
+
+### Reproduce V7 from the repository root
+
+```sh
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+python3 experiments/prepare_data.py
+octave-cli -qf --eval "addpath experiments; test_paper; test_v6; test_compact; test_v7; test_evaluator; check_compact; audit_components"
+octave-cli -qf --eval "addpath experiments; run_v7('data','v7_runs')"
+python3 experiments/v7_summary.py v7_runs --out v7_results
+```
+
+Use `v7_suite('Y','data','v7_runs',121,'release')` for one case. The summary expects every block below. It validates budgets, shapes, scores, objective accounting and pairing, and writes per-fit means, Table 2 comparisons, paired differences and independent replay checks.
+
+| Block | Seeds | Comparison |
+| --- | --- | --- |
+| release | 121–126 | Fixed V7, graph alone, first and last pretrained layers, unsupervised, semi-supervised and permuted observed labels |
+| reference, matched | 121–123 | V6 fast at fixed decay 0.3 with dataset-specific seeds, and V7 structural controls |
+| plain40, inertial40, cold | 81–83 | Graph-free starts with plain or safeguarded momentum MU, and structural controls using momentum |
+| main, confirm | 81–83, 101–103 | Earlier 0.25 whitening experiment and additional masks |
+| late, random, structure | 81–83 | Last-factor, graph-free and structural comparisons for main |
+| final, v6, ablate | 111–116, 111–113, 111–113 | Earlier 0.30 experiment, V6 reference and structural comparisons |
+| repair, fix25 | 111–113, 81–83 | Repeat final and main with explicit component handling on COIL20 and CMUPIE |
+
+Only `release` is the current profile. The two earlier whitening experiments deliberately replay the uncorrected eigensolver and should stay separate. Their structural controls cover Yale, COIL20 and CMUPIE. Both `matched` and `cold` cover all five datasets. Settings were developed on these benchmarks. New seeds test sensitivity to randomness on the same matrices.
+
+For structural comparisons, `fixed_left` freezes F and L, `fixed_right` freezes R, and `fixed_both` freezes both sets. H, S and readouts can still change. `collapsed` replaces the nonlinear basis chain by its current effective first-layer matrix. These four controls check equal initial losses. `feature` and `basis` keep one deep chain using the original pretrained prefix. The latter changes the clustering dimension. `shallow` and `deep` keep one reconstruction and prediction branch. Different parameterizations can have different starting losses and compute costs.
+
+The first ceiling of 10% of a random permutation supplies observed labels. Only the semi-supervised solver sees those labels. Clustering scores average all ten k-means++ starts per fit before averaging seeds. The primary scores use all columns. The additional `free_*` scores rematch clusters on the remaining columns, and `head_acc` uses direct head predictions there. This is transductive evaluation. The raw setup and pretraining times repeat across models sharing a cache. Measure peak RSS on Linux by running `measure_compact('O',false)` and `measure_compact('O',true)` in separate Octave processes, then repeat in reverse order for the same input. This isolates cache management under a common random V6 fit and excludes graph construction.
+
 ## V6 · Calibrated two-stage solver
 
 Use `gdnmf_paper` with `gdnmf_v6_config()` for a random-start fit with calibrated output matrices. The latent factors, squared activation, losses (7) and (10), and final code for clustering follow the same model as V5. Only observed labels are passed to the solver. The earlier `gdnmf_paper_config()` remains available for comparisons.
