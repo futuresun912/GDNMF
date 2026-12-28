@@ -1,9 +1,9 @@
 function gdnmf_paired_trials(id,X,y,K,o,out,seeds,block,names)
-%GDNMF_PAIRED_TRIALS Shared V10–V12 evaluator, with one cache per seed.
+%GDNMF_PAIRED_TRIALS Shared V10–V13 evaluator, with one cache per seed.
 % Call through the version-specific suite to set the study protocol and RNG guard.
 n=numel(y); setup=0;
 damping=o.damping;
-sync=any(strcmp(block,{'sync','sync11'}));
+sync=any(strcmp(block,{'sync','sync11','sync12'}));
 for seed=seeds
     rng(151000+seed,'twister'); perm=randperm(n); q=ceil(.1*n);
     J=perm(1:q); T=perm(q+1:end);
@@ -29,10 +29,15 @@ for seed=seeds
         assert(tf>=0); tracer=onCleanup(@()fclose(tf));
         fprintf(tf,'dataset,block,seed,model,iteration,step,rec_gain,before,encoder,after,reconstruction,prior_rec\n');
     end
+    replay={};
     if sync
         o.tol=0;
         if isfield(o,'schedule'), o=rmfield(o,'schedule'); end
-        o.schedule=v11_common_steps(X,J,y(J),K,o,a);
+        if isfield(o,'predict_radius') || strcmp(block,'sync12')
+            [o.schedule,replay]=v11_common_steps(X,J,y(J),K,o,a);
+        else
+            o.schedule=v11_common_steps(X,J,y(J),K,o,a);
+        end
     end
     path=fullfile(out,sprintf('%s_%s_%03d.csv',id,block,seed));
     fid=fopen(path,'w'); assert(fid>=0); file=onCleanup(@()fclose(fid));
@@ -62,10 +67,17 @@ for seed=seeds
             case 'shuffled', L=L(order);
             case 'code', b.transport(2)=0;
             case 'steady', b.transport(4)=0;
+            case 'plain', b.predict_radius=0;
             end
-            ts=cputime; timer=tic;
-            [H,m]=gdnmf_paper(X,I,L,K,b,cache);
-            fit=toc(timer); cpu=cputime-ts;
+            if isempty(replay)
+                ts=cputime; timer=tic;
+                [H,m]=gdnmf_paper(X,I,L,K,b,cache);
+                fit=toc(timer); cpu=cputime-ts;
+            else
+                assert(any(strcmp(name,{'semi','fixed_left','fixed_right','fixed_both'})));
+                item=replay{1+b.freeze_left+2*b.freeze_right};
+                m=item.model; H=m.params.H; fit=item.time; cpu=item.cpu;
+            end
             h=m.history;
             assert(all(isfinite(h(:))) && all(diff(h(:,1))<=0));
             assert(all(m.encoder_loss<=h(1:end-1,1)) && all(h(2:end,1)<=m.encoder_loss));

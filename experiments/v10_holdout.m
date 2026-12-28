@@ -3,7 +3,7 @@ function v10_holdout(id,folder,out,seeds,profile,version)
 % Fit ordinary GDNMF to a row-mean-filled matrix. The true missing values
 % enter only the post-fit errors. This is a transductive diagnostic.
 if nargin<6, version=10; end
-assert(isscalar(version) && any(version==[10 11 12]));
+assert(isscalar(version) && any(version==[10 11 12 13]));
 if nargin<2, folder='data'; end
 % Use only Z to choose the adaptive profile in each trial.
 if nargin<5, profile='joint'; end
@@ -29,7 +29,9 @@ for seed=seeds
     center=sum(double(Z),2)./sum(~hide,2);
     [row,~]=find(hide); Z(hide)=center(row);
     solver=version-strcmp(profile,'control');
-    if solver==12
+    if solver==13
+        o=gdnmf_v13_config(Z,K);
+    elseif solver==12
         o=gdnmf_v12_config(Z,K);
     elseif solver==11
         o=gdnmf_v11_config(Z,K);
@@ -42,12 +44,21 @@ for seed=seeds
     a=gdnmf_pretrain(Z,o);
     if sync
         % Choose a common path using the imputed input only.
-        o.tol=0; o.schedule=v11_common_steps(Z,J,y(J),K,o,a);
+        o.tol=0;
+        if solver==13
+            [o.schedule,replay]=v11_common_steps(Z,J,y(J),K,o,a);
+        else
+            o.schedule=v11_common_steps(Z,J,y(J),K,o,a);
+        end
     end
     names={'semi','fixed_left','fixed_right','fixed_both'};
     for j=1:4
         o.freeze_left=bitand(j-1,1)>0; o.freeze_right=bitand(j-1,2)>0;
-        [H,m]=gdnmf_paper(Z,J,y(J),K,o,a);
+        if sync && solver==13
+            m=replay{j}.model; H=m.params.H;
+        else
+            [H,m]=gdnmf_paper(Z,J,y(J),K,o,a);
+        end
         if sync, assert(isequal(m.steps,o.schedule)); end
         if j==1, initial=m.history(1,:); end
         assert(isequal(initial,m.history(1,:)) && all(diff(m.history(:,1))<=0));

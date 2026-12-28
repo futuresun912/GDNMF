@@ -1,18 +1,17 @@
-function schedule=v11_common_steps(X,J,y,K,o,a)
-%V11_COMMON_STEPS Hold every accepted step equal across all four freezes.
-% Start with the full model's accepted path. For each control, replay the
-% current schedule with ordinary backtracking. After each pass the common
-% feasible prefix grows by at least one step. No evaluation labels enter.
+function [schedule,replay]=v11_common_steps(X,J,y,K,o,a)
+%V11_COMMON_STEPS Hold accepted step sizes equal across all four freezes.
+% With one output retain only step vectors. With two, return the last
+% compatible fits in bit-mask order (left=1, right=2). Each fit is for
+% these inputs and this call only. No evaluation labels enter here.
 assert(~o.freeze_left && ~o.freeze_right && ~isfield(o,'schedule'));
 o.tol=0;
-[~,full]=gdnmf_paper(X,J,y,K,o,a);
-schedule=full.steps;
-assert(numel(schedule)==o.max_iter,'Full model stopped before the budget.');
-% Identical accepted steps imply identical iterates from the fixed cache,
-% even if the earlier proposal was backtracked. Store only step vectors,
-% not the (much larger) trained models or latent codes.
-accepted=cell(1,4);
-accepted{1}=schedule;
+keep=nargout>1;
+accepted=cell(1,4); replay=cell(1,4);
+[accepted{1},replay{1}]=solve(X,J,y,K,o,a,keep);
+schedule=accepted{1};
+% An accepted path determines the iterates, even after backtracking.
+% Each pass fixes at least one more leading step. A final shrinking pass
+% can leave some caches at a different last step, so check every entry.
 for pass=1:o.max_iter
     previous=schedule;
     for mask=0:3
@@ -20,12 +19,30 @@ for pass=1:o.max_iter
         o.freeze_left=bitand(mask,1)>0;
         o.freeze_right=bitand(mask,2)>0;
         o.schedule=previous;
-        [~,m]=gdnmf_paper(X,J,y,K,o,a);
-        assert(numel(m.steps)==o.max_iter,'No jointly feasible replay.');
-        accepted{mask+1}=m.steps;
-        schedule=min(schedule,m.steps);
+        [accepted{mask+1},replay{mask+1}]=solve(X,J,y,K,o,a,keep);
+        schedule=min(schedule,accepted{mask+1});
     end
-    if isequal(schedule,previous), return; end
+    if isequal(schedule,previous), break; end
 end
-% The evaluation pass additionally checks every accepted step.
+if keep
+    for mask=0:3
+        if isequal(accepted{mask+1},schedule), continue; end
+        o.freeze_left=bitand(mask,1)>0;
+        o.freeze_right=bitand(mask,2)>0;
+        o.schedule=schedule;
+        [steps,replay{mask+1}]=solve(X,J,y,K,o,a,true);
+        assert(isequal(steps,schedule),'Inconsistent final step schedule.');
+    end
+end
+end
+
+function [steps,r]=solve(X,J,y,K,o,a,keep)
+r=[];
+if keep, ts=cputime; timer=tic; end
+[~,m]=gdnmf_paper(X,J,y,K,o,a);
+if keep
+    r=struct('time',toc(timer),'cpu',cputime-ts,'model',m);
+end
+steps=m.steps;
+assert(numel(steps)==o.max_iter,'No jointly feasible replay.');
 end
