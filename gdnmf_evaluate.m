@@ -1,4 +1,4 @@
-function [scores, details, pred] = gdnmf_evaluate(H, y, K, repeats, seed, idx, cacheMB)
+function [scores, details, pred] = gdnmf_evaluate(H, y, K, repeats, seed, idx, cacheMB, fast)
 %GDNMF_EVALUATE Cluster columns of the last-layer representation.
 % scores = [Hungarian ACC, arithmetic NMI, micro purity], averaged over
 % independent k-means++ starts. details.all and details.unlabeled each
@@ -9,6 +9,10 @@ function [scores, details, pred] = gdnmf_evaluate(H, y, K, repeats, seed, idx, c
 % Optional cacheMB limits an extra double Gram matrix (MiB, default 0).
 % Only k-means++ seeding uses the cache. Roundoff can change near ties.
 % If it would exceed the budget, use the original streaming products.
+% fast=false retains the V5 full Lloyd and Hungarian steps for parity tests.
+if nargin < 8 || isempty(fast), fast = true; end
+validateattributes(fast, {'logical','numeric'}, {'scalar','real'});
+assert(fast==0 || fast==1, 'Expected a Boolean fast flag.');
 if nargin < 4 || isempty(repeats), repeats = 10; end
 if nargin < 5 || isempty(seed), seed = 123; end
 if nargin < 6, idx = []; end
@@ -49,19 +53,19 @@ details.all = zeros(repeats,3);
 details.unlabeled = nan(repeats,3);
 details.iterations = zeros(repeats,1);
 for r = 1:repeats
-    [z, details.iterations(r)] = cluster_once(X, norm2, K, gram);
+    [z, details.iterations(r)] = cluster_once(X, norm2, K, gram, fast);
     pred(:,r) = z;
-    details.all(r,:) = metrics(y, z, K);
+    details.all(r,:) = metrics(y, z, K, fast);
     if all(unlabeled)
         details.unlabeled(r,:) = details.all(r,:);
     elseif any(unlabeled)
-        details.unlabeled(r,:) = metrics(y(unlabeled), z(unlabeled), K);
+        details.unlabeled(r,:) = metrics(y(unlabeled), z(unlabeled), K, fast);
     end
 end
 scores = mean(details.all,1);
 end
 
-function [z, iter] = cluster_once(X, norm2, K, gram)
+function [z, iter] = cluster_once(X, norm2, K, gram, fast)
 n = size(X,2);
 if K == n
     z = randperm(n)';
@@ -69,6 +73,7 @@ if K == n
     return
 end
 % k-means++ maintains only the nearest squared distance for each point.
+useLookup = fast && exist('OCTAVE_VERSION','builtin') ~= 0;
 trials = 2+floor(log(K));
 u = rand(trials,K);
 seeds = zeros(1,K);
@@ -87,9 +92,14 @@ for k = 2:K
     if sums(end) > 0
         % Greedy k-means++ takes the candidate with lowest inertia.
         % This uses only features, and still produces just one Lloyd run.
-        candidates = zeros(1,trials);
-        for j=1:trials
-            candidates(j)=find(sums > u(j,k)*sums(end),1);
+        if useLookup
+            % First strictly greater cumulative weight, including ties.
+            candidates = 1 + lookup(sums,u(:,k)'*sums(end));
+        else
+            candidates = zeros(1,trials);
+            for j=1:trials
+                candidates(j)=find(sums > u(j,k)*sums(end),1);
+            end
         end
         if isempty(gram), dots = X(:,candidates)'*X;
         else, dots = gram(:,candidates)'; end
@@ -105,12 +115,44 @@ end
 C = X(:,seeds);
 z = zeros(n,1);
 batch = max(1,floor(2^20/K));
+active = true(K,1);
+partial = fast && ~issparse(X) && n <= batch && K>=8;
+% Bound changes from using differently shaped GEMMs in double precision.
+% Revert to the full product on close decisions, preserving tie behavior.
+tol = 64*size(X,1)*eps(max(norm2));
 for iter = 1:300
     % The squared norm of x is constant across centers. Bound the size
     % of temporary K-by-batch distance blocks on larger inputs.
     offset = sum(C.*C,1)';
     if n <= batch
-        [dist, ids] = min(bsxfun(@minus, offset, 2*(C'*X)),[],1);
+        fullStep = true;
+        if partial && nnz(active)<K/3
+            % A point assigned to an unchanged center need only consider
+            % moving competitors. Points at moving centers compare to all.
+            moved = find(active);
+            ix = find(active(ids));
+            A = bsxfun(@minus,offset(moved),2*(C(:,moved)'*X));
+            [d,j] = min(A,[],1);
+            A(j + numel(moved)*(0:n-1)) = Inf;
+            ambiguous = (abs(d-dist)<=tol) | (d<dist & min(A,[],1)<=d+tol);
+            ambiguous(ix) = false;
+            if ~any(ambiguous)
+                A = bsxfun(@minus,offset,2*(C'*X(:,ix)));
+                [q,r] = min(A,[],1);
+                A(r + K*(0:numel(ix)-1)) = Inf;
+                if all(min(A,[],1)>q+tol)
+                    fullStep = false;
+                    better = d < dist;
+                    ids(better) = moved(j(better));
+                    dist(better) = d(better);
+                    ids(ix) = r;
+                    dist(ix) = q;
+                end
+            end
+        end
+        if fullStep
+            [dist, ids] = min(bsxfun(@minus, offset, 2*(C'*X)),[],1);
+        end
     else
         dist = zeros(1,n);
         ids = zeros(1,n);
@@ -120,7 +162,14 @@ for iter = 1:300
         end
     end
     count = accumarray(ids(:), 1, [K 1]);
-    if any(count == 0)
+    relocated = any(count == 0);
+    if relocated && partial && ~fullStep
+        % Preserve the original distance ordering for farthest-point ties.
+        [dist, ids] = min(bsxfun(@minus,offset,2*(C'*X)),[],1);
+        count = accumarray(ids(:),1,[K 1]);
+        relocated = any(count==0);
+    end
+    if relocated
         % Relocate a far point without creating another empty cluster.
         [~, order] = sort(dist + norm2,'descend');
         p = 1;
@@ -133,17 +182,25 @@ for iter = 1:300
             p = p+1;
         end
     end
-    if isequal(z, ids(:)), break; end
+    changed = z~=ids(:);
+    if ~any(changed), break; end
+    if partial && iter>1 && ~relocated
+        active(:) = false;
+        active(z(changed)) = true;
+        active(ids(changed)) = true;
+    elseif partial
+        active(:) = true;
+    end
     z = ids(:);
     C = X * sparse((1:n)', z, 1./count(z), n, K);
 end
 end
 
-function score = metrics(y, z, K)
+function score = metrics(y, z, K, fast)
 N = numel(y);
 T = full(sparse(y,z,1,K,K));
 purity = sum(max(T,[],1))/N;
-acc = assignment_weight(T)/N;
+acc = assignment_weight(T, fast)/N;
 rows = sum(T,2);
 cols = sum(T,1)';
 [i,j,w] = find(T);
@@ -159,14 +216,23 @@ end
 score = [acc nmi purity];
 end
 
-function total = assignment_weight(T)
+function total = assignment_weight(T, fast)
 % Maximum-weight Hungarian assignment. Grow one alternating tree per
 % cluster. Row prices keep the matched edges tight. Prefer a free row
 % on ties, which avoids long augmentations on sparse count tables.
 K = size(T,1);
 price = zeros(K,1);
 match = zeros(K,1);
-[~, order] = sort(max(T,[],1),'descend');
+% All nonconflicting column maxima are already tight at zero prices.
+% Pre-match one column for each preferred row before growing any trees.
+[mx,preferred] = max(T,[],1);
+[~, order] = sort(mx,'descend');
+if fast
+    first = accumarray(preferred(order)',(1:K)',[K 1],@min,0);
+    used = first>0;
+    match(used) = order(first(used));
+    order(first(used)) = [];
+end
 for root = order
     gain = T(:,root) - price;
     parent = zeros(K,1);

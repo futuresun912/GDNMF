@@ -4,6 +4,76 @@ MATLAB / GNU Octave implementation of **Generalized Discriminative Deep Non-Nega
 
 [Paper](https://ijcai.org/proceedings/2023/0499.pdf) · [DOI](https://doi.org/10.24963/ijcai.2023/499) · [Original implementation and supplement](https://github.com/Gabrielx0098/GD2NMF/tree/36c52295572d95959acab2271d5b31e1c63c833a)
 
+## V6 · Calibrated two-stage solver
+
+Use `gdnmf_paper` with `gdnmf_v6_config()` for a random-start fit with calibrated output matrices. The latent factors, squared activation, losses (7) and (10), and final code for clustering follow the same model as V5. Only observed labels are passed to the solver. The earlier `gdnmf_paper_config()` remains available for comparisons.
+
+### Quick start
+
+From the repository root, prepare Yale with `python3 experiments/prepare_data.py --only Y`. The following example explicitly opts into the V5 feature initializer. For random initialization, use `a = gdnmf_pretrain(X,o)`. A cache is tied to the values and column order of X.
+
+```matlab
+addpath experiments
+load data/Y.mat
+K = max(y);
+rng(151021,'twister')
+p = randperm(size(X,2));
+J = p(1:ceil(.1*numel(p)));
+o = gdnmf_v6_config('fast');
+o.seed = 161021;
+H0 = paper_seed(X,K,'Y',o);
+a = gdnmf_pretrain(X,o,H0);
+[Hu,mu] = gdnmf_paper(X,[],[],K,o,a);
+[H,m] = gdnmf_paper(X,J,y(J),K,o,a);
+[score,details] = gdnmf_evaluate(H,y,K,10,171021,J,96);
+unobserved = p(numel(J)+1:end);
+pred = gdnmf_predict(m,unobserved);
+mean(pred(:) == reshape(y(unobserved),[],1))
+```
+
+| Profile | MU cap per pretraining subproblem | Projected sweeps | Readout sweeps per accepted step | Alpha with labels |
+| --- | ---: | ---: | ---: | ---: |
+| `gdnmf_v6_config()` | 300 | 300 | 1 | 100 |
+| `gdnmf_v6_config('full')` | 8 | 8 | 1 | 10 |
+| `gdnmf_v6_config('fast')` | 8 | 4 | 2 | 10 |
+
+The limits are upper bounds. All profiles use r = 0.3 unless overridden. Optional `gdnmf_v6_config('fast',X,K)` chooses the smallest r on the published grid giving at least K coordinates after two layers. It raises an error if none exists. This changes both layer widths and the optional feature initializer. The width study keeps that comparison separate.
+
+### Changes to optimization
+
+- **Initialization.** A positive scalar rescales the deep reconstruction by its least-squares projection onto X. Three fixed-code multiplicative sweeps initialize W and the applicable label heads. With both branches enabled each starts at half scale. Observed columns are sorted and class rows are canonicalized, then returned in the caller's class order. Renaming class IDs has no effect on the representation.
+- **Descent.** Backtracking first checks the projected encoder step with readouts fixed. Readout updates (24)–(26) use the new U for the V step. They are kept only if the loss stays nonincreasing. `m.encoder_loss` records the intermediate objective. Loss accumulation uses double precision, including when the factors are single precision.
+- **Computation.** The accepted encoder cache supplies the nonlinear reconstructions. Readout sweeps share Gram products, fixed residual terms and numerators. Backpropagation omits gradients superseded by the multiplicative rules. The fast profile changes the update schedule and can reach a different solution.
+- **Scoring.** The accelerated evaluator updates distances to changed k-means centers and falls back to full assignment for ambiguous comparisons. Non-conflicting column maxima initialize Hungarian matching. Pass `false` as the eighth argument to `gdnmf_evaluate` to use full assignment. The parity tests compare raw cluster IDs, iteration counts and both sets of metrics.
+
+### Reproduce the paired experiments
+
+```sh
+python3 experiments/prepare_data.py
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+octave-cli -qf --eval "addpath experiments; test_gdnmf; test_v2; test_v3; test_v4; test_paper; test_v6; test_evaluator"
+octave-cli -qf --eval "addpath experiments; run_v6('data','v6_runs')"
+python3 experiments/v6_summary.py v6_runs --out v6_results
+octave-cli -qf --eval "addpath experiments; time_evaluator('data','time_eval.csv',6,5)"
+```
+
+To run a single case, use `v6_suite('Y','data','v6_runs',21,'confirm')`. The complete summary expects all blocks. Each file records ten k-means++ starts on one representation for each method. Average these starts first. Each seed specifies the split, pretraining and k-means streams using the V5 offsets. A separate stream at 181000 plus the seed shuffles only the observed label values. All fits are transductive.
+
+| Block | Seeds | Comparisons |
+| --- | --- | --- |
+| warm | 11–13 | Fixed feature seed, pretrained H, V5 at alpha 100 (old) and 10 (matched), V6 at 100 (strong) and 10 (full), shuffled labels, both unsupervised models. Also compare architectures on Yale, COIL20 and CMUPIE. |
+| random | 11 | No feature seed. Up to 80 pretraining iterations per subproblem followed by 8 refinement sweeps. |
+| speed | 11–13 | Cycle the timing order of matched, full and fast. Repeated fits are replication checks. Timers cover refinement and readout initialization. They exclude shared preprocessing, pretraining, verification and evaluation. |
+| confirm | 21–23 | Additional masks with the fixed fast profile, V5 controls and shuffled training labels. Keep this block visible when reporting pooled six-seed means. |
+| ablate | 21–23 | Same fast profile with basis-only, feature-only, shallow-only and deep-only controls. Compare both layers of the same unsupervised fit. |
+| width | Both sets | Check the optional width rule on ARface, the one benchmark where the rule changes r. |
+
+The output includes per-fit means, Table 2 deltas, signed paired differences, timing ratios and replication checks. All reported final losses are reconstructed independently in double precision. Only compare losses for the same alpha and targets. `head_acc` uses the fitted label heads on unobserved columns with no cluster rematching. `head_mse` is the mean squared Euclidean error per unobserved example. The auxiliary `free_*` clustering metrics use a separate optimal assignment on that subset. The same unobserved features are present during training.
+
+The optional feature seed uses dataset-specific transforms developed on these benchmarks. Compare the initial and pretrained codes before attributing gains to the learned layers. Repeated masks test sensitivity on the same public feature matrices. Original data fingerprints and evaluation conventions remain uncertain, as detailed below.
+
+## V5 · Original two-stage comparison
+
 Use **V5** for the two-stage algorithm in Sections 4 and 5. The default `gdnmf_paper` uses random NMF initialization, separate layer widths, the square activation, and the actual final code for clustering. The optional feature initialization and the earlier versions below are separate experiments.
 
 ## V5 quick start

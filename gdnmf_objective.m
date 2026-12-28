@@ -1,13 +1,20 @@
-function [loss,d,cache,M] = gdnmf_objective(M,X,idx,Y,alpha,cache,forwardOnly,updateMU)
+function [loss,d,cache,M] = gdnmf_objective(M,X,idx,Y,alpha,cache,forwardOnly,updateMU,encoderOnly)
 %GDNMF_OBJECTIVE Equation (10), and its derivative at one common iterate.
 % X is p by n. Y contains ONLY the labeled columns, in idx order.
 % Optional cache must correspond to exactly this model and batch.
 % Optional updateMU performs (24)-(26) after rebuilding the chains.
 % Request the fourth output in that case. It is the state scored below.
+% With an accepted trial cache, MU reuses its unchanged hidden factors.
+% encoderOnly skips unused W,U,V gradients in a projected encoder sweep.
+if nargin<9, encoderOnly=false; end
 if nargin<8, updateMU=false; end
-if updateMU, assert(isempty(cache) && nargout==4,'MU requires a fresh pass and updated parameters.'); end
+if updateMU, assert(nargout==4,'MU requires updated parameters.'); end
 if nargin<6 || isempty(cache)
     [cache,M]=forward(M,X,idx,Y,alpha,updateMU);
+elseif updateMU
+    % Reuse only the nonlinear chains of the accepted trial.
+    M=multiply(M,cache,X,idx,Y,alpha);
+    cache=residuals(M,cache,X,idx,Y,alpha);
 end
 loss=cache.loss;
 if nargout<2 || (nargin>=7 && forwardOnly), d=[]; return; end
@@ -26,7 +33,7 @@ if ~strcmp(M.branch,'shallow')
     d.F=a;
     b=cache.A'*E;
     if ~isempty(idx)
-        d.U=B*G{1}(:,idx)';
+        if encoderOnly, d.U=[]; else, d.U=B*G{1}(:,idx)'; end
         b(:,idx)=b(:,idx)+M.U'*B;
     end
     for l=1:numel(M.R)
@@ -38,10 +45,10 @@ else
     b=zeros(size(M.H),class(X));
 end
 if ~strcmp(M.branch,'deep')
-    d.W=E*M.H';
+    if encoderOnly, d.W=[]; else, d.W=E*M.H'; end
     b=b+M.W'*E;
     if ~isempty(idx)
-        d.V=B*M.H(:,idx)';
+        if encoderOnly, d.V=[]; else, d.V=B*M.H(:,idx)'; end
         b(:,idx)=b(:,idx)+M.V'*B;
     end
 end
@@ -64,19 +71,34 @@ for i=nr:-1:1
 end
 if ~strcmp(M.branch,'shallow'), c.A=c.F{1}*M.S; end
 if updateMU, M=multiply(M,c,X,idx,Y,alpha); end
+c=residuals(M,c,X,idx,Y,alpha);
+end
+
+function c=residuals(M,c,X,idx,Y,alpha)
 if strcmp(M.branch,'shallow')
     c.E=M.W*M.H-X;
     c.B=M.V*M.H(:,idx)-Y;
 else
-    c.E=c.A*c.G{1}-X;
+    if isfield(c,'base')
+        c.E=c.base;
+        c=rmfield(c,'base');
+    else
+        c.E=c.A*c.G{1}-X;
+        if isfield(M,'reuse') && M.reuse, c.base=c.E; end
+    end
     c.B=M.U*c.G{1}(:,idx)-Y;
     if ~strcmp(M.branch,'deep')
         c.E=c.E+M.W*M.H;
         c.B=c.B+M.V*M.H(:,idx);
     end
 end
-c.reconstruction=.5*double(norm(c.E,'fro'))^2;
-c.supervision=.5*double(alpha)*double(norm(c.B,'fro'))^2;
+if isfield(M,'accurate') && M.accurate
+    c.reconstruction=.5*squared(c.E);
+    c.supervision=.5*double(alpha)*squared(c.B);
+else
+    c.reconstruction=.5*double(norm(c.E,'fro'))^2;
+    c.supervision=.5*double(alpha)*double(norm(c.B,'fro'))^2;
+end
 c.loss=c.reconstruction+c.supervision;
 c.B=alpha*c.B;
 end
@@ -86,21 +108,36 @@ function M=multiply(M,c,X,idx,Y,alpha)
 % W denominator is evaluated through narrow Gram products.
 deep=~strcmp(M.branch,'shallow'); linear=~strcmp(M.branch,'deep');
 H=M.H; G=c.G{1}; tiny=cast(eps,class(X));
+iters=1;
+if isfield(M,'readout_steps'), iters=M.readout_steps; end
 if linear
-    D=M.W*(H*H');
-    if deep, D=D+c.A*(G*H'); end
-    M.W=M.W.*((X*H')./(D+tiny));
+    num=X*H'; gram=H*H';
+    if deep, fixed=c.A*(G*H'); end
+    for t=1:iters
+        D=M.W*gram;
+        if deep, D=D+fixed; end
+        M.W=M.W.*(num./(D+tiny));
+    end
 end
 if isempty(idx) || alpha==0, return; end
 H=H(:,idx); G=G(:,idx);
-if deep
-    pred=M.U*G;
-    if linear, pred=pred+M.V*H; end
-    M.U=M.U.*((Y*G')./(pred*G'+tiny));
+if deep, numU=Y*G'; end
+if linear, numV=Y*H'; end
+for t=1:iters
+    if deep
+        pred=M.U*G;
+        if linear, pred=pred+M.V*H; end
+        M.U=M.U.*(numU./(pred*G'+tiny));
+    end
+    if linear
+        pred=M.V*H;
+        if deep, pred=pred+M.U*G; end
+        M.V=M.V.*(numV./(pred*H'+tiny));
+    end
 end
-if linear
-    pred=M.V*H;
-    if deep, pred=pred+M.U*G; end
-    M.V=M.V.*((Y*H')./(pred*H'+tiny));
 end
+
+function v=squared(A)
+if isempty(A), v=0; return; end
+x=double(A(:)); v=dot(x,x);
 end

@@ -3,11 +3,18 @@ function [H,m]=gdnmf_paper(X,idx,labels,K,o,a)
 %   X is p by n. Supply only the q labels at idx. Without labels use [],[].
 %   o=gdnmf_paper_config(). An optional, label-free gdnmf_pretrain cache
 %   must be computed on exactly X, in the same order and precision.
+%   gdnmf_v6_config enables deterministic readouts and two descent checks.
 %   Shorter prefixes of the two chains support paired ablations.
 if nargin<5, o=gdnmf_paper_config(); end
 validateattributes(X,{'numeric'},{'2d','nonempty','real','finite','nonnegative','nonsparse'});
 [p,n]=size(X);
+for key={'calibrate','safeguard','accurate'}
+    if ~isfield(o,key{1}), o.(key{1})=false; end
+    validateattributes(o.(key{1}),{'logical'},{'scalar'});
+end
 validateattributes(K,{'numeric'},{'scalar','integer','positive','<=',n});
+if ~isfield(o,'readout_steps'), o.readout_steps=1; end
+validateattributes(o.readout_steps,{'numeric'},{'scalar','positive','integer','finite'});
 validateattributes(o.max_iter,{'numeric'},{'integer','scalar','nonnegative','finite'});
 for key={'alpha','tol'}
     validateattributes(o.(key{1}),{'numeric'},{'real','scalar','nonnegative','finite'});
@@ -28,6 +35,11 @@ if ~isempty(idx)
     validateattributes(labels,{'numeric'},{'vector','integer','positive','<=',K});
 end
 idx=double(idx(:)'); labels=double(labels(:)');
+vocabulary=[];
+if o.calibrate && ~isempty(idx) && o.alpha>0
+    [idx,perm]=sort(idx); labels=labels(perm);
+    [labels,vocabulary]=gdnmf_observed(idx,labels,K);
+end
 if isempty(idx) || o.alpha==0
     idx=[]; o.alpha=0; Y=zeros(0,0,o.precision);
 else
@@ -47,27 +59,35 @@ if ~strcmp(o.branch,'shallow')
     M.F=a.F{o.left}; M.S=a.S;
     M.L=a.L(1:o.left-1); M.R=a.R(1:o.right-1);
 end
-% Draw in a fixed order so common readouts match in branch ablations.
-r=size(M.H,1);
-W=rand(p,r,o.precision);
-if ~strcmp(o.branch,'deep'), M.W=W; end
-if ~isempty(idx)
-    U=rand(K,size(a.G{1},1),o.precision); V=rand(K,r,o.precision);
-    if ~strcmp(o.branch,'shallow'), M.U=U; end
-    if ~strcmp(o.branch,'deep'), M.V=V; end
-end
-% Empty readouts must retain their inner dimensions for no-label products.
-if isempty(idx)
-    if ~strcmp(o.branch,'shallow'), M.U=zeros(0,size(a.G{1},1),o.precision); end
-    if ~strcmp(o.branch,'deep'), M.V=zeros(0,r,o.precision); end
+if o.readout_steps>1, M.readout_steps=o.readout_steps; end
+if o.accurate, M.accurate=true; end
+if o.safeguard, M.reuse=true; end
+if o.calibrate
+    M=gdnmf_calibrate(M,X,idx,Y);
+else
+    % Draw in a fixed order so common readouts match in branch ablations.
+    r=size(M.H,1);
+    W=rand(p,r,o.precision);
+    if ~strcmp(o.branch,'deep'), M.W=W; end
+    if ~isempty(idx)
+        U=rand(K,size(a.G{1},1),o.precision); V=rand(K,r,o.precision);
+        if ~strcmp(o.branch,'shallow'), M.U=U; end
+        if ~strcmp(o.branch,'deep'), M.V=V; end
+    end
+    % Empty readouts must retain their inner dimensions for no-label products.
+    if isempty(idx)
+        if ~strcmp(o.branch,'shallow'), M.U=zeros(0,size(a.G{1},1),o.precision); end
+        if ~strcmp(o.branch,'deep'), M.V=zeros(0,r,o.precision); end
+    end
 end
 [f,~,c]=gdnmf_objective(M,X,idx,Y,o.alpha,[],true);
 assert(isfinite(f),'Nonfinite initial loss.');
 history=zeros(o.max_iter+1,3); steps=zeros(o.max_iter,1);
 history(1,:)=[f c.reconstruction c.supervision];
+encoder=zeros(o.max_iter,1);
 step=o.step; count=0; reason='budget';
 for t=1:o.max_iter
-    [~,D]=gdnmf_objective(M,X,idx,Y,o.alpha,c);
+    [~,D]=gdnmf_objective(M,X,idx,Y,o.alpha,c,false,false,true);
     % All backpropagated derivatives use a single common model state.
     D.H=direction(M.H,D.H);
     if ~strcmp(o.branch,'shallow')
@@ -83,11 +103,17 @@ for t=1:o.max_iter
         end
         for j=1:numel(M.L), T.L{j}=max(0,M.L{j}-step*D.L{j}); end
         for j=1:numel(M.R), T.R{j}=max(0,M.R{j}-step*D.R{j}); end
-        [g,~,next,T]=gdnmf_objective(T,X,idx,Y,o.alpha,[],true,true);
+        [g,~,next,T]=gdnmf_objective(T,X,idx,Y,o.alpha,[],true,~o.safeguard);
         if isfinite(g) && g<=f, accepted=true; break; end
         step=step/2;
     end
     if ~accepted, reason='line_search'; break; end
+    encoder(t)=g;
+    if o.safeguard
+        % Only update the readouts after the encoder passed on its own.
+        [q,~,after,N]=gdnmf_objective(T,X,idx,Y,o.alpha,next,true,true);
+        if isfinite(q) && q<=g, T=N; g=q; next=after; end
+    end
     rel=(f-g)/max(f,eps); M=T; c=next; f=g;
     count=t; history(t+1,:)=[f c.reconstruction c.supervision]; steps(t)=step;
     if rel<o.tol, reason='tolerance'; break; end
@@ -95,9 +121,14 @@ for t=1:o.max_iter
 end
 H=M.H;
 if nargout>1
+    if ~isempty(vocabulary)
+        if ~isempty(M.U), M.U(vocabulary,:)=M.U; end
+        if ~isempty(M.V), M.V(vocabulary,:)=M.V; end
+    end
     m=struct('params',M,'history',history(1:count+1,:),'steps',steps(1:count), ...
         'stop',reason,'idx',idx,'G1',c.G{1},'init',a.G{o.right},'opts',o, ...
         'pretraining',a.opts,'warm',a.warm);
+    if o.safeguard, m.encoder_loss=encoder(1:count); end
 end
 end
 
