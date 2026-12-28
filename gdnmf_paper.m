@@ -34,6 +34,11 @@ if joint
     validateattributes(o.step_cap,{'numeric'},{'real','scalar','positive','finite'});
     validateattributes(o.rec_growth,{'numeric'},{'real','scalar','nonnegative','finite'});
 end
+if isfield(o,'transport')
+    assert(joint && ~o.local_only,'Transport requires joint updates and nonlocal gradients.');
+    validateattributes(o.transport,{'numeric'},{'vector','real','finite','numel',4,'nonnegative'});
+    assert(o.transport(1)>0 && o.transport(2)<=1 && o.transport(3)>0,'Invalid transport parameters.');
+end
 if isfield(o,'schedule')
     validateattributes(o.schedule,{'numeric'},{'vector','real','finite','positive','numel',o.max_iter});
     assert(joint,'Schedule replay requires joint steps.');
@@ -73,6 +78,11 @@ if isempty(idx) || o.alpha==0
     idx=[]; o.alpha=0; Y=zeros(0,0,o.precision);
 else
     Y=cast(full(sparse(labels,1:numel(idx),1,K,numel(idx))),o.precision);
+end
+pool=[];
+if isfield(o,'groups_per_class')
+    assert(isfield(o,'transport') && o.calibrate,'Grouping requires canonical observed labels.');
+    pool=gdnmf_reference_groups(labels,o.groups_per_class);
 end
 if nargin<6, a=gdnmf_pretrain(X,o); end
 assert(isequal(a.size,[p n]) && a.opts.decay_rate==o.decay_rate && ...
@@ -151,6 +161,8 @@ encoder=zeros(o.max_iter,1);
 if o.balance_gradient
     diagnostics=zeros(o.max_iter,3);
     if joint, recGain=zeros(o.max_iter,1); end
+    transport=isfield(o,'transport') && ~isempty(idx);
+    if transport, mixing=zeros(o.max_iter,1); end
     if isempty(idx), o.step=min(o.step,.01); end
 end
 step=o.step; count=0; reason='budget';
@@ -185,7 +197,16 @@ for t=1:o.max_iter
     if o.split_steps, part='shared'; end
     [~,D]=gdnmf_objective(M,X,idx,Y,o.alpha,c,false,false,true,part);
     if o.balance_gradient
-        [D.H,diagnostics(t,:)]=gdnmf_code_direction(M,c,D.H,idx);
+        policy=[];
+        if transport
+            % Feedback uses the accepted encoder trial only. No readout
+            % improvement or score on an unobserved column enters here.
+            rate=0;
+            if t>1, rate=max(0,recGain(t-1))/steps(t-1); end
+            mixing(t)=o.transport(3)*(1+min(3,o.transport(4)*rate));
+            policy=[o.transport(1) o.transport(2) mixing(t)];
+        end
+        [D.H,diagnostics(t,:)]=gdnmf_code_direction(M,c,D.H,idx,policy,pool);
     end
     D.H=direction(M.H,D.H);
     if ~strcmp(o.branch,'shallow'), D.S=direction(M.S,D.S); end
@@ -252,6 +273,11 @@ if nargout>1
     m=struct('params',M,'history',history(1:count+1,:),'steps',steps(1:count), ...
         'stop',reason,'idx',idx,'G1',c.G{1},'init',initialH,'opts',o, ...
         'pretraining',a.opts,'warm',a.warm);
+    if o.balance_gradient && transport
+        m.mixing=mixing(1:count);
+        m.references=numel(idx);
+        if ~isempty(pool), m.references=numel(pool.counts); end
+    end
     if joint, m.encoder_rec_gain=recGain(1:count); end
     if o.balance_gradient, m.gradient_stats=diagnostics(1:count,:); end
     if o.split_steps

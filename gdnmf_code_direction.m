@@ -1,8 +1,9 @@
-function [proposal,stats]=gdnmf_code_direction(M,c,g,idx)
+function [proposal,stats]=gdnmf_code_direction(M,c,g,idx,policy,pool)
 %GDNMF_CODE_DIRECTION Balanced trial for the final code in Eq. (10).
 % Inputs are the current model, its forward cache, the full derivative
 % with respect to H, and observed columns only. No target is added.
 % stats = [reconstruction norm, supervision norm, fallback flag].
+if nargin<6, pool=[]; end
 H=M.H; rec=g;
 if ~isempty(idx)
     % The cached label residual already includes alpha.
@@ -39,7 +40,23 @@ if supNorm>0
     % local_only is a matched control with no cross-sample transfer.
     mix=5;
     if isfield(M,'transfer_scale'), mix=10; end
-    if isfield(M,'local_only') && M.local_only
+    if nargin>=5 && ~isempty(policy)
+        mix=policy(3);
+        Z=H; deep=[]; weight=policy(2);
+        if weight>0 && ~strcmp(M.branch,'shallow')
+            % diag(A'*A) gives a scale-invariant diagonal metric on G1.
+            % No feature-by-sample reconstruction or Gram matrix is needed.
+            scale=sqrt(sum(c.A.^2,1))';
+            deep=bsxfun(@times,c.G{1},scale);
+        else
+            weight=0;
+        end
+        if ~isfield(M,'transfer_scale')
+            Z=bsxfun(@minus,Z,mean(Z,2));
+            if weight>0, deep=bsxfun(@minus,deep,mean(deep,2)); end
+        end
+        delta=gdnmf_transfer(Z,idx,v,policy(1),256,deep,weight,pool);
+    elseif isfield(M,'local_only') && M.local_only
         delta=zeros(size(H),class(H));
         delta(:,idx)=bsxfun(@minus,v,mean(v,1));
     elseif isfield(M,'transfer_scale')
