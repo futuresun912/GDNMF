@@ -8,10 +8,11 @@ function [H,m]=gdnmf_paper(X,idx,labels,K,o,a)
 if nargin<5, o=gdnmf_paper_config(); end
 validateattributes(X,{'numeric'},{'2d','nonempty','real','finite','nonnegative','nonsparse'});
 [p,n]=size(X);
-for key={'calibrate','safeguard','accurate','flush_readouts','compact','freeze_left','freeze_right'}
+for key={'calibrate','safeguard','accurate','flush_readouts','compact','balance_start','split_steps','freeze_left','freeze_right'}
     if ~isfield(o,key{1}), o.(key{1})=false; end
     validateattributes(o.(key{1}),{'logical'},{'scalar'});
 end
+assert(~o.split_steps || o.safeguard,'Split steps require the readout safeguard.');
 validateattributes(K,{'numeric'},{'scalar','integer','positive','<=',n});
 if ~isfield(o,'readout_steps'), o.readout_steps=1; end
 validateattributes(o.readout_steps,{'numeric'},{'scalar','positive','integer','finite'});
@@ -54,6 +55,15 @@ assert(isequal(a.input,X),'Pretraining data or column order changed.');
 state=rng; restore=onCleanup(@()rng(state)); %#ok<NASGU>
 rng(mod(double(o.seed)+100003,2^32),'twister');
 M.branch=o.branch; M.H=a.G{o.right};
+if o.balance_start
+    % Initialization only. The fitted code is never rescaled for scoring.
+    s=sqrt(sum(M.H.^2,1));
+    keep=s>0;
+    if any(keep)
+        M.H(:,keep)=bsxfun(@times,M.H(:,keep),mean(s(keep))./s(keep));
+    end
+end
+initialH=M.H;
 M.F=[]; M.S=[]; M.L={}; M.R={}; M.W=[]; M.U=[]; M.V=[];
 if ~strcmp(o.branch,'shallow')
     M.F=a.F{o.left}; M.S=a.S;
@@ -88,48 +98,67 @@ history=zeros(o.max_iter+1,3); steps=zeros(o.max_iter,1);
 history(1,:)=[f c.reconstruction c.supervision];
 encoder=zeros(o.max_iter,1);
 step=o.step; count=0; reason='budget';
+% In split mode first update the transformations with an independent
+% line search. Recompute the shared H,S gradient at the accepted state.
+chainStep=o.step;
+chainLoss=zeros(o.max_iter,1); chainSteps=chainLoss;
+canMove=o.split_steps && ~strcmp(o.branch,'shallow') && ...
+    (~o.freeze_left || (~o.freeze_right && ~isempty(M.R)));
 for t=1:o.max_iter
-    [~,D]=gdnmf_objective(M,X,idx,Y,o.alpha,c,false,false,true);
-    % All backpropagated derivatives use a single common model state.
-    D.H=direction(M.H,D.H);
-    if ~strcmp(o.branch,'shallow')
-        D.F=direction(M.F,D.F); D.S=direction(M.S,D.S);
+    base=f; chain=f;
+    if canMove
+        [~,D]=gdnmf_objective(M,X,idx,Y,o.alpha,c,false,false,true,'chains');
+        D=chain_direction(M,D,o);
+        scale=chainStep;
+        for ls=1:16
+            T=chain_trial(M,D,scale,o);
+            [v,~,trial]=gdnmf_objective(T,X,idx,Y,o.alpha,[],true);
+            if isfinite(v) && v<=base
+                M=T; c=trial; chain=v;
+                chainSteps(t)=scale;
+                chainStep=min(.08,scale*1.2);
+                break
+            end
+            trial=[]; scale=scale/2;
+        end
+        trial=[]; T=[];
     end
-    for j=1:numel(M.L), D.L{j}=direction(M.L{j},D.L{j}); end
-    for j=1:numel(M.R), D.R{j}=direction(M.R{j},D.R{j}); end
-    % Only G1 is needed from the old cache if every trial is rejected.
-    % Drop all dense residual references before allocating the next trial.
+    chainLoss(t)=chain;
+    part='all';
+    if o.split_steps, part='shared'; end
+    [~,D]=gdnmf_objective(M,X,idx,Y,o.alpha,c,false,false,true,part);
+    D.H=direction(M.H,D.H);
+    if ~strcmp(o.branch,'shallow'), D.S=direction(M.S,D.S); end
+    if ~o.split_steps, D=chain_direction(M,D,o); end
+    % Retain only G1 on a possible full rollback. Split mode needs
+    % the accepted chain cache if the shared trial alone is rejected.
     if o.compact
-        c=struct('G',{{c.G{1}}});
+        if chainSteps(t)==0, c=struct('G',{{c.G{1}}}); end
         after=[]; next=[]; N=[];
     end
     accepted=false;
     for ls=1:24
         T=M; T.H=max(0,M.H-step*D.H);
-        if ~strcmp(o.branch,'shallow')
-            if ~o.freeze_left, T.F=max(0,M.F-step*D.F); end
-            T.S=max(0,M.S-step*D.S);
-        end
-        if ~o.freeze_left
-            for j=1:numel(M.L), T.L{j}=max(0,M.L{j}-step*D.L{j}); end
-        end
-        if ~o.freeze_right
-            for j=1:numel(M.R), T.R{j}=max(0,M.R{j}-step*D.R{j}); end
-        end
+        if ~strcmp(o.branch,'shallow'), T.S=max(0,M.S-step*D.S); end
+        if ~o.split_steps, T=chain_trial(T,D,step,o); end
         [g,~,next,T]=gdnmf_objective(T,X,idx,Y,o.alpha,[],true,~o.safeguard);
-        if isfinite(g) && g<=f, accepted=true; break; end
+        if isfinite(g) && g<=chain, accepted=true; break; end
         if o.compact, next=[]; end
         step=step/2;
     end
-    if ~accepted, reason='line_search'; break; end
+    if ~accepted
+        if chainSteps(t)==0, reason='line_search'; break; end
+        T=M; next=c; g=chain;
+    else
+        steps(t)=step;
+    end
     encoder(t)=g;
     if o.safeguard
-        % Only update the readouts after the encoder passed on its own.
         [q,~,after,N]=gdnmf_objective(T,X,idx,Y,o.alpha,next,true,true);
         if isfinite(q) && q<=g, T=N; g=q; next=after; end
     end
-    rel=(f-g)/max(f,eps); M=T; c=next; f=g;
-    count=t; history(t+1,:)=[f c.reconstruction c.supervision]; steps(t)=step;
+    rel=(base-g)/max(base,eps); M=T; c=next; f=g;
+    count=t; history(t+1,:)=[f c.reconstruction c.supervision];
     if rel<o.tol, reason='tolerance'; break; end
     step=min(.08,step*1.2);
 end
@@ -140,9 +169,32 @@ if nargout>1
         if ~isempty(M.V), M.V(vocabulary,:)=M.V; end
     end
     m=struct('params',M,'history',history(1:count+1,:),'steps',steps(1:count), ...
-        'stop',reason,'idx',idx,'G1',c.G{1},'init',a.G{o.right},'opts',o, ...
+        'stop',reason,'idx',idx,'G1',c.G{1},'init',initialH,'opts',o, ...
         'pretraining',a.opts,'warm',a.warm);
+    if o.split_steps
+        m.chain_loss=chainLoss(1:count); m.chain_steps=chainSteps(1:count);
+    end
     if o.safeguard, m.encoder_loss=encoder(1:count); end
+end
+end
+
+function D=chain_direction(M,D,o)
+if ~o.freeze_left && ~isempty(M.F)
+    D.F=direction(M.F,D.F);
+    for j=1:numel(M.L), D.L{j}=direction(M.L{j},D.L{j}); end
+end
+if ~o.freeze_right
+    for j=1:numel(M.R), D.R{j}=direction(M.R{j},D.R{j}); end
+end
+end
+
+function T=chain_trial(T,D,step,o)
+if ~o.freeze_left && ~isempty(T.F)
+    T.F=max(0,T.F-step*D.F);
+    for j=1:numel(T.L), T.L{j}=max(0,T.L{j}-step*D.L{j}); end
+end
+if ~o.freeze_right
+    for j=1:numel(T.R), T.R{j}=max(0,T.R{j}-step*D.R{j}); end
 end
 end
 

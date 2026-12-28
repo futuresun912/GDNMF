@@ -3,12 +3,25 @@ function a=gdnmf_pretrain(X,o,Hseed,Bseed)
 % Optional Hseed initializes only the coefficients of the last right NMF.
 % Optional Bseed initializes only the first linear coefficient matrix B.
 % Omit both seeds to use random coefficients. Optional identity_bridge
-% solves B = S*G1 exactly. right_iter sets the final right MU budget.
+% solves B = S*G1 exactly. right_iter sets the final right sweep budget.
+% V8 damping selects projected least-squares proposals. An optional
+% root_warmup precedes one ordinary MU sweep on the original data.
 if nargin<2, o=gdnmf_paper_config(); end
 if nargin<3, Hseed=[]; end
 if nargin<4, Bseed=[]; end
 if isfield(o,'momentum')
     validateattributes(o.momentum,{'numeric'},{'real','scalar','nonnegative','<',1});
+end
+compress=false;
+if isfield(o,'root_warmup')
+    validateattributes(o.root_warmup,{'logical'},{'scalar'});
+    compress=o.root_warmup;
+    assert(~compress || isfield(o,'damping'),'Root warm-up requires damping.');
+end
+if isfield(o,'damping')
+    validateattributes(o.damping,{'numeric'},{'scalar','real','finite','positive'});
+    assert(~isfield(o,'momentum') || o.momentum==0, ...
+        'Choose damped least squares or MU momentum separately.');
 end
 if isfield(o,'right_iter')
     validateattributes(o.right_iter,{'numeric'},{'scalar','positive','integer','finite'});
@@ -46,7 +59,26 @@ a=struct('input',X,'width',width,'size',size(X),'warm',~isempty(Hseed)||~isempty
 a.F=cell(1,o.left); a.G=cell(1,o.right);
 a.L=cell(1,o.left-1); a.R=cell(1,o.right-1);
 a.trace=cell(1,o.left+o.right);
-[a.F{1},B,a.trace{1}]=factor(X,k,o,Bseed);
+if compress
+    % Compress intensities only to initialize the first subproblem.
+    % A normal MU sweep then fits X, with a separate trace since the
+    % warm-up and the linear fit have different reconstruction targets.
+    [F,B,a.warmup_trace]=factor(sqrt(X),k,o,Bseed);
+    before=double(norm(X-F*B,'fro'))^2;
+    tiny=cast(eps,class(X));
+    V=F.*((X*B')./(F*(B*B')+tiny));
+    C=B.*((V'*X)./((V'*V)*B+tiny));
+    after=double(norm(X-V*C,'fro'))^2;
+    if isfinite(after) && after<=before
+        F=V; B=C; a.trace{1}=after;
+    else
+        a.trace{1}=[];
+    end
+    a.linear_initial=before;
+    a.F{1}=F;
+else
+    [a.F{1},B,a.trace{1}]=factor(X,k,o,Bseed);
+end
 start=[]; if o.right==1, start=Hseed; end
 if identity
     % B already has exactly k nonnegative rows. I*B attains zero
@@ -73,6 +105,10 @@ function [W,H,trace]=factor(A,k,o,H)
 % Gram matrices. Compute ||A-WH||^2 using products already needed by MU.
 [m,n]=size(A); W=rand(m,k,class(A));
 if isempty(H), H=rand(k,n,class(A)); end
+if isfield(o,'damping')
+    [W,H,trace]=projected(A,W,H,o);
+    return
+end
 trace=zeros(o.pre_iter,1);
 tiny=cast(eps,class(A));
 % Avoid slow subnormal products during long single-precision runs.
@@ -116,4 +152,46 @@ for t=1:o.pre_iter
     if t>1 && abs(value-trace(t-1))<o.pre_tol*trace(t-1), break; end
 end
 trace=trace(1:t);
+end
+
+function [W,H,trace]=projected(A,W,H,o)
+% One randomized start. Damping is used only to propose updates.
+% Score each full sweep on the unregularized subproblem and reject
+% increases. The identity bridge is still handled by the caller.
+trace=zeros(o.pre_iter,1); count=0;
+energy=sum(double(A(:)).^2);
+gram=H*H';
+last=double(norm(A-W*H,'fro'))^2;
+for t=1:o.pre_iter
+    V=solve_rows(A*H',gram,o.damping);
+    scale=sqrt(sum(V.^2,1)); scale(scale==0)=1;
+    V=bsxfun(@rdivide,V,scale);
+    cross=V'*A; D=V'*V;
+    B=solve_rows(cross',D,o.damping)';
+    G=B*B';
+    loss=energy+dot(double(G(:)),double(D(:)))-2*dot(double(cross(:)),double(B(:)));
+    if loss<sqrt(eps(class(A)))*energy || abs(loss-last)<sqrt(eps(class(A)))*energy
+        % Near cancellation, compare explicit residuals in the same precision.
+        loss=double(norm(A-V*B,'fro'))^2;
+    end
+    if ~isfinite(loss) || loss>last || (energy>0 && ~any(B(:))), break; end
+    W=V; H=B; gram=G; count=t; trace(t)=loss;
+    if last-loss<o.pre_tol*last, break; end
+    last=loss;
+end
+trace=trace(1:count);
+end
+
+function P=solve_rows(C,G,damping)
+% Project a damped least-squares proposal onto the nonnegative orthant,
+% then minimize the original row residual along each projected ray.
+D=G; ii=1:size(G,1)+1:numel(G);
+lambda=max(realmin(class(G)),damping*mean(G(ii)));
+D(ii)=G(ii)+lambda;
+P=max(0,(D\C')');
+den=sum(P.*(P*G),2);
+num=sum(P.*C,2);
+gain=zeros(size(num),class(num));
+use=den>0; gain(use)=num(use)./den(use);
+P=bsxfun(@times,P,gain);
 end

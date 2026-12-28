@@ -1,4 +1,4 @@
-function [loss,d,cache,M] = gdnmf_objective(M,X,idx,Y,alpha,cache,forwardOnly,updateMU,encoderOnly)
+function [loss,d,cache,M] = gdnmf_objective(M,X,idx,Y,alpha,cache,forwardOnly,updateMU,encoderOnly,part)
 %GDNMF_OBJECTIVE Equation (10), and its derivative at one common iterate.
 % X is p by n. Y contains ONLY the labeled columns, in idx order.
 % Optional cache must correspond to exactly this model and batch.
@@ -6,7 +6,11 @@ function [loss,d,cache,M] = gdnmf_objective(M,X,idx,Y,alpha,cache,forwardOnly,up
 % Request the fourth output in that case. It is the state scored below.
 % With an accepted trial cache, MU reuses its unchanged hidden factors.
 % encoderOnly skips unused W,U,V gradients in a projected encoder sweep.
+% The split solver requests only chain or shared (H,S) derivatives.
+% Unrequested blocks must not be used by the caller.
+if nargin<10, part='all'; end
 if nargin<9, encoderOnly=false; end
+chains=~strcmp(part,'shared'); shared=~strcmp(part,'chains');
 if nargin<8, updateMU=false; end
 if updateMU, assert(nargout==4,'MU requires updated parameters.'); end
 if nargin<6 || isempty(cache)
@@ -23,14 +27,17 @@ E=cache.E; B=cache.B;
 F=cache.F; G=cache.G;
 if ~strcmp(M.branch,'shallow')
     J=E*G{1}';
-    d.S=F{1}'*J;
-    a=J*M.S';
-    for l=1:numel(M.L)
-        z=a.*(2*cache.ZL{l});
-        d.L{l}=F{l+1}'*z;
-        a=z*M.L{l}';
+    if shared, d.S=F{1}'*J; end
+    if chains
+        a=J*M.S';
+        for l=1:numel(M.L)
+            z=a.*(2*cache.ZL{l});
+            d.L{l}=F{l+1}'*z;
+            a=z*M.L{l}';
+        end
+        d.F=a;
     end
-    d.F=a;
+    if ~shared && isempty(M.R), return; end
     b=cache.A'*E;
     if ~isempty(idx)
         if encoderOnly, d.U=[]; else, d.U=B*G{1}(:,idx)'; end
@@ -38,7 +45,8 @@ if ~strcmp(M.branch,'shallow')
     end
     for l=1:numel(M.R)
         z=b.*(2*cache.ZR{l});
-        d.R{l}=z*G{l+1}';
+        if chains, d.R{l}=z*G{l+1}'; end
+        if ~shared && l==numel(M.R), return; end
         b=M.R{l}'*z;
     end
 else

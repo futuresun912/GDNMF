@@ -4,6 +4,81 @@ MATLAB / GNU Octave implementation of **Generalized Discriminative Deep Non-Nega
 
 [Paper](https://ijcai.org/proceedings/2023/0499.pdf) · [DOI](https://doi.org/10.24963/ijcai.2023/499) · [Original implementation and supplement](https://github.com/Gabrielx0098/GD2NMF/tree/36c52295572d95959acab2271d5b31e1c63c833a)
 
+## V8 · Random-start training and two-sided ablations
+
+Use `gdnmf_v8_config(X,K)` to train from random factors without an external embedding, a sample graph, an eigendecomposition or a dataset ID. This is an experimental solver for the same two-sided architecture and objectives (7) and (10). The V7 spectral profile and the earlier solver remain available separately. Keep their results separate when comparing to Table 2.
+
+### Fit and score
+
+Prepare Yale with `python3 experiments/prepare_data.py --only Y` (NumPy and SciPy), or supply a nonnegative feature-by-sample matrix and a known cluster count. Only observed labels are supplied during semi-supervised training.
+
+```matlab
+addpath experiments
+load data/Y.mat
+K = max(y);
+rng(151161,'twister')
+p = randperm(size(X,2));
+J = p(1:ceil(.1*numel(p)));
+o = gdnmf_v8_config(X,K);
+o.seed = 161161;
+a = gdnmf_pretrain(X,o);
+[Hu,mu] = gdnmf_paper(X,[],[],K,o,a);
+[H,m] = gdnmf_paper(X,J,y(J),K,o,a);
+scores = gdnmf_evaluate(H,y,K,10,171161,J,96)
+before = gdnmf_evaluate(m.init,y,K,10,171161,J,96)
+```
+
+### Optimization choices
+
+- **Random initialization.** The same two-layer width rule as V7 depends on matrix dimensions and K. The square middle subproblem uses the exact initialization S = I and G₁ = B. All nontrivial subproblems start with random factors. The learned sample codes are scored directly.
+- **Damped least squares.** Given a fixed dictionary, solve the small normal equations with a diagonal shift proportional to the mean Gram diagonal. Project the proposal to the nonnegative orthant, then minimize the unpenalized row residual along each projected ray. Normalize dictionary columns before solving for coefficients. Reject a sweep if it increases the subproblem loss. The shift is confined to the proposal. The final objective has no new penalty. This changes the optimization algorithm relative to the published multiplicative updates.
+- **Input scaling.** The default profile uses four warm-up sweeps on the elementwise square root of X and one multiplicative sweep on X for the first linear factorization. Its two losses are recorded separately. With more than 20% exact zeros, use X throughout and damping 3 instead of 0.1. This empirical choice and the iteration limits were developed using the five public benchmarks. Both nonlinear subproblems have four sweeps. The `raw` profile skips the warm-up and uses four damped sweeps on X for every dataset.
+- **Refinement.** Before fitting the readouts, equalize the nonzero column norms of the initial code to their mean. This affects the starting state. The model then fits the original X, using four common-gradient projected sweeps, backtracking and up to two readout sweeps per accepted step. The supervised weight is 10. The `split` profile starts like `raw` and gives the transformations a separate line search, followed by a fresh gradient for H and S. It records both intermediate losses and step histories. The extra pass costs time and may lead to a different local solution.
+
+### Measure both chains independently
+
+`experiments/v8_suite.m` clones a common pretrained state and checks the initial objective in the four training modes. F and L parameterize the basis side, R the feature transformation. S, H and the readouts stay trainable in every mode.
+
+| Model | Update F and L | Update R |
+| --- | --- | --- |
+| semi | Yes | Yes |
+| fixed_left | No | Yes |
+| fixed_right | Yes | No |
+| fixed_both | No | No |
+
+For a score where larger is better, the interaction is full minus right-only minus left-only plus neither. The two conditional effects compare the full model to each single update. A positive interaction by itself does not imply that the full model beats both. In `factorial.csv`, loss reduction is defined as one minus final loss divided by the common starting loss.
+
+The natural depth controls `feature` and `basis` implement the two one-sided architectures using pretrained prefixes. They can have different starting losses and `basis` has a wider clustering code. `collapsed` instead starts with the equivalent effective first basis, preserving the initial loss. `deep` and `shallow` remove one prediction and reconstruction branch. The reset diagnostic restores the pretrained transformations in an already fitted model without changing its final code. It measures conditional dependence of the loss only.
+
+### Reproduce V8
+
+Run from the repository root. Set the BLAS thread count before starting Octave. The hidden-entry experiment is a separate diagnostic and does not enter the clustering summary.
+
+```sh
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+python3 experiments/prepare_data.py
+octave-cli -qf --eval "addpath experiments; test_paper; test_v6; test_v7; test_v8"
+python3 experiments/test_v8_summary.py
+octave-cli -qf --eval "addpath experiments; run_v8('data','v8_runs')"
+octave-cli -qf --eval "addpath experiments; for key={'Y','O','P27','C','AR'}, v8_holdout(key{1},'data','v8_holdout'); end"
+python3 experiments/v8_summary.py v8_runs --held v8_holdout --out v8_results
+```
+
+For one trial use `v8_suite('Y','data','v8_runs',161,'joint')`. For one dataset use `run_v8('data','v8_runs',{'Y'})`. The summary expects these blocks on all five datasets.
+
+| Block | Seed indices | Purpose |
+| --- | --- | --- |
+| joint | 161–166 | V8 default, code before and after initial scaling, unsupervised and semi-supervised fits, permuted observed labels |
+| factor | 161–166 | Full replay, both freeze flags, one-sided depths, collapsed basis and single branches |
+| control | 161–166 | V7 random momentum with 40 sweeps per nontrivial subproblem and no graph |
+| raw | 161–163 | Direct damped pretraining without input compression |
+| main | 141–146 | Development experiment with raw input and separate line searches |
+| paired, coupled | 141–143 | Split structural controls and the four common-gradient controls on the same starting states |
+| sensitivity | 141–143 | Remove initial code balancing, remove both balancing and split steps, or double the coupled refinement budget |
+| cold, graph | 141–143 | V7 random momentum and V7 spectral references on the development splits |
+
+The 10% label masks, pretraining factors, k-means++ draws and label permutations use offsets 151000, 161000, 171000 and 181000 plus the seed index. Average all ten clustering starts per code before averaging seeds. The `free_*` metrics rematch clusters on the unlabeled columns. `head_acc` is a direct label prediction on those columns. `v8_holdout` independently masks each feature entry with probability 0.1 (offset 191000), fills it with the observed row mean, then compares reconstructions against the hidden values. This measures transductive recovery on partially observed examples. It does not test new samples. Timing fields for shared caches repeat across models. Compare the cost of one pretraining plus one fit, and count graph construction separately when applicable.
+
 ## V7 · Early initialization and controlled comparisons
 
 The V7 profile keeps the two nonlinear chains, the squared activations, the objectives in Eqs. (7) and (10), and clustering on the trained last-layer code. It changes initialization and the optimization budget. The optional graph is a strong source of clustering information. Always compare the final code with the graph code alone and with random starts before attributing improvements to learning.
