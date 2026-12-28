@@ -12,6 +12,9 @@ if nargin<4, Bseed=[]; end
 if isfield(o,'momentum')
     validateattributes(o.momentum,{'numeric'},{'real','scalar','nonnegative','<',1});
 end
+if isfield(o,'fast_products')
+    validateattributes(o.fast_products,{'logical'},{'scalar'});
+end
 compress=false;
 if isfield(o,'root_warmup')
     validateattributes(o.root_warmup,{'logical'},{'scalar'});
@@ -178,7 +181,11 @@ for t=1:o.pre_iter
     scale=sqrt(sum(V.^2,1)); scale(scale==0)=1;
     V=bsxfun(@rdivide,V,scale);
     cross=V'*A; D=V'*V;
-    B=solve_rows(cross',D,o.damping)';
+    if isfield(o,'fast_products') && o.fast_products
+        B=solve_rows(cross,D,o.damping,true);
+    else
+        B=solve_rows(cross',D,o.damping)';
+    end
     G=B*B';
     loss=energy+dot(double(G(:)),double(D(:)))-2*dot(double(cross(:)),double(B(:)));
     if loss<sqrt(eps(class(A)))*energy || abs(loss-last)<sqrt(eps(class(A)))*energy
@@ -193,15 +200,23 @@ end
 trace=trace(1:count);
 end
 
-function P=solve_rows(C,G,damping)
+function P=solve_rows(C,G,damping,columns)
 % Project a damped least-squares proposal onto the nonnegative orthant,
 % then minimize the original row residual along each projected ray.
 D=G; ii=1:size(G,1)+1:numel(G);
 lambda=max(realmin(class(G)),damping*mean(G(ii)));
 D(ii)=G(ii)+lambda;
-P=max(0,(D\C')');
-den=sum(P.*(P*G),2);
-num=sum(P.*C,2);
+if nargin>3 && columns
+    % Solve the transposed problem in its native column layout. This
+    % avoids four large transposes. Floating-point association can differ.
+    P=max(0,D\C);
+    den=sum(P.*(G*P),1);
+    num=sum(P.*C,1);
+else
+    P=max(0,(D\C')');
+    den=sum(P.*(P*G),2);
+    num=sum(P.*C,2);
+end
 gain=zeros(size(num),class(num));
 use=den>0; gain(use)=num(use)./den(use);
 P=bsxfun(@times,P,gain);

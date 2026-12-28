@@ -2,7 +2,7 @@ function [loss,d,cache,M] = gdnmf_objective(M,X,idx,Y,alpha,cache,forwardOnly,up
 %GDNMF_OBJECTIVE Equation (10), and its derivative at one common iterate.
 % X is p by n. Y contains ONLY the labeled columns, in idx order.
 % Optional cache must correspond to exactly this model and batch.
-% Optional updateMU performs (24)-(26) after rebuilding the chains.
+% Optional updateMU performs (24)-(26) or HALS for W after rebuilding the chains.
 % Request the fourth output in that case. It is the state scored below.
 % With an accepted trial cache, MU reuses its unchanged hidden factors.
 % encoderOnly skips unused W,U,V gradients in a projected encoder sweep.
@@ -15,6 +15,9 @@ if nargin<8, updateMU=false; end
 if updateMU, assert(nargout==4,'MU requires updated parameters.'); end
 if nargin<6 || isempty(cache)
     [cache,M]=forward(M,X,idx,Y,alpha,updateMU);
+elseif isfield(cache,'calibrated')
+    assert(~updateMU);
+    cache=residuals(M,rmfield(cache,'calibrated'),X,idx,Y,alpha);
 elseif updateMU
     % Reuse only the nonlinear chains of the accepted trial.
     M=multiply(M,cache,X,idx,Y,alpha);
@@ -122,7 +125,27 @@ flush=isfield(M,'flush_readouts') && M.flush_readouts;
 floorValue=realmin(class(X));
 iters=1;
 if isfield(M,'readout_steps'), iters=M.readout_steps; end
-if linear
+if linear && isfield(M,'hals') && M.hals>0
+    % Cyclic exact coordinate minimization for W with H and the deep
+    % product fixed. Reuse AG-X of the accepted trial when available.
+    gram=H*H';
+    if ~deep
+        cross=X*H';
+    elseif isfield(c,'base')
+        cross=-(c.base*H');
+    else
+        cross=X*H'-c.A*(G*H');
+    end
+    W=M.W;
+    for t=1:M.hals
+        for k=1:size(H,1)
+            if gram(k,k)>0
+                W(:,k)=max(0,W(:,k)+(cross(:,k)-W*gram(:,k))/gram(k,k));
+            end
+        end
+    end
+    M.W=W;
+elseif linear
     num=X*H'; gram=H*H';
     if deep, fixed=c.A*(G*H'); end
     for t=1:iters

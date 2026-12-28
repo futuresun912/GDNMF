@@ -29,16 +29,25 @@ end
 % Suppress the common component while retaining some radial motion.
 proposal=bsxfun(@minus,rec,.98*mean(rec,1));
 if supNorm>0
-    % Share a change of coordinates across samples. For the centered
-    % normalized code C, multiply the sparse supervised derivative by
-    % I+C'*C using two narrow products, never forming a sample Gram matrix.
-    C=bsxfun(@minus,H,mean(H,2));
-    C=bsxfun(@rdivide,C,max(sqrt(sum(C.^2,1)),1e-8));
-    v=bsxfun(@minus,v,mean(v,1));
-    delta=(v*C(:,idx)')*C;
-    delta(:,idx)=delta(:,idx)+v;
+    % Both variants use only the observed derivative and current H.
+    % local_only is a matched control with no cross-sample transfer.
+    mix=5;
+    if isfield(M,'transfer_scale'), mix=10; end
+    if isfield(M,'local_only') && M.local_only
+        delta=zeros(size(H),class(H));
+        delta(:,idx)=bsxfun(@minus,v,mean(v,1));
+    elseif isfield(M,'transfer_scale')
+        delta=gdnmf_transfer(H,idx,v,M.transfer_scale);
+    else
+        % Right multiplication by I+C'*C through two narrow products.
+        C=bsxfun(@minus,H,mean(H,2));
+        C=bsxfun(@rdivide,C,max(sqrt(sum(C.^2,1)),1e-8));
+        v=bsxfun(@minus,v,mean(v,1));
+        delta=(v*C(:,idx)')*C;
+        delta(:,idx)=delta(:,idx)+v;
+    end
     a=norm(proposal,'fro'); b=norm(delta,'fro');
-    if b>0, proposal=proposal+(5*a/b)*delta; end
+    if b>0, proposal=proposal+(mix*a/b)*delta; end
 end
 % Mixing the two derivatives can spoil descent. Check the feasible
 % direction, then backtrack on the original joint loss in gdnmf_paper.

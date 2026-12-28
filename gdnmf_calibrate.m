@@ -1,18 +1,32 @@
-function M=gdnmf_calibrate(M,X,idx,Y)
+function [M,c]=gdnmf_calibrate(M,X,idx,Y)
 %GDNMF_CALIBRATE Initialize readouts before differentiating Eq. (10).
 % Start from constant positive rows and fit by nonnegative MU on the
 % pretrained representation. Scale each branch to the data before adding.
 hasDeep=~strcmp(M.branch,'shallow'); hasLinear=~strcmp(M.branch,'deep');
 H=M.H; share=1/(hasDeep+hasLinear);
+% Optionally pass the two unchanged chains to the first objective call.
+if nargout>1
+    c.F=cell(1,numel(M.L)+1); c.G=cell(1,numel(M.R)+1);
+    c.F{end}=M.F; c.G{end}=M.H;
+    c.ZL=cell(1,numel(M.L)); c.ZR=cell(1,numel(M.R));
+    c.calibrated=true;
+end
 if hasDeep
     F=M.F; G=H;
-    for i=numel(M.L):-1:1, F=(F*M.L{i}).^2; end
-    for i=numel(M.R):-1:1, G=(M.R{i}*G).^2; end
+    for i=numel(M.L):-1:1
+        Z=F*M.L{i}; F=Z.^2;
+        if nargout>1, c.ZL{i}=Z; c.F{i}=F; end
+    end
+    for i=numel(M.R):-1:1
+        Z=M.R{i}*G; G=Z.^2;
+        if nargout>1, c.ZR{i}=Z; c.G{i}=G; end
+    end
     A=F*M.S;
     % <X,A*G> and ||A*G||^2 without forming a large prediction.
     cross=X*G'; gram=G*G';
     scale=inner(A,cross)/max(inner(A,A*gram),realmin);
     if isfinite(scale) && scale>0, M.S=M.S*cast(share*scale,class(X)); end
+    if nargout>1, c.A=F*M.S; end
     M.U=share*fit_positive(Y,G(:,idx),3);
 end
 if hasLinear

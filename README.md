@@ -4,6 +4,79 @@ MATLAB / GNU Octave implementation of **Generalized Discriminative Deep Non-Nega
 
 [Paper](https://ijcai.org/proceedings/2023/0499.pdf) · [DOI](https://doi.org/10.24963/ijcai.2023/499) · [Original implementation and supplement](https://github.com/Gabrielx0098/GD2NMF/tree/36c52295572d95959acab2271d5b31e1c63c833a)
 
+## V10 · Random initialization and joint decoder refinement
+
+Use `gdnmf_v10_config(X,K)` for the experimental solver. It preserves the two factor chains, square activation, reconstruction and masked supervision in Eqs. (7) and (10). It changes the starting factors, search directions, steps and decoder update. For the paper-oriented optimization path use `gdnmf_paper_config()`. All earlier profiles remain available.
+
+### Quick start
+
+Run `python3 experiments/prepare_data.py --only Y` first. X is a nonnegative feature-by-sample matrix. Supply the known class count and only the labels of the observed columns. The same label-free pretraining cache can be used for either objective.
+
+```matlab
+addpath experiments
+load data/Y.mat
+K = 15;
+seed = 201;
+rng(151000+seed,'twister')
+order = randperm(size(X,2));
+J = order(1:ceil(.1*size(X,2)));
+o = gdnmf_v10_config(X,K);
+o.seed = 161000+seed;
+a = gdnmf_pretrain(X,o);
+[H,m] = gdnmf_paper(X,J,y(J),K,o,a);
+[Hu,mu] = gdnmf_paper(X,[],[],K,o,a);
+scores = gdnmf_evaluate(H,y,K,10,171000+seed,J,96)
+```
+
+### What changes
+
+- **Initialization.** Start from V9 random nonnegative factors. No sample graph or eigensolver initializes H. The V9 row-scaled warm-up branch additionally contracts normalized initial codes toward their mean. For centered input column lengths r and normalized centered columns D, compute q as the column norms of DᵀD via the feature covariance. Standardize √(r/q) across columns to z. Scale the centered unit code by exp(clip(0.5z − 0.5, −1.5, 0)), restore its mean and multiply by the mean original norm. This heuristic acts once before readout calibration. Zero code columns stay zero.
+- **Supervised trials.** When more than 20% of X is zero or the row-scaled branch applies, set alpha to 100. For each current unit code, weight the centered supervised gradients of observed columns by softmax of 100 times their cosine similarity. Compute blocks of at most 256 query columns. The weights require O(256q) working memory for q observed examples. This step uses sample similarities during fitting. It adds no graph penalty or new training labels. The proposed supervised component has ten times the norm of the adjusted reconstruction component. Initial and maximum relative steps are 0.20 for sparse inputs and 0.25 for the row-scaled branch. Transformation and S radii are one tenth as large. Other inputs keep the V9 supervised direction and alpha 10. Without labels the code uses the ordinary gradient and starts at 0.01.
+- **Readouts and computation.** Each accepted encoder trial is followed by one cyclic nonnegative least-squares sweep (HALS) for W and four multiplicative sweeps for the label readouts. The decoder reuses the cached deep residual. For at least as many samples as features, solve the damped coefficient problem in column layout and reuse initial forward products during calibration. Floating-point orders may differ. Keep both descent checks and the three-sweep refinement budget. Only H goes to clustering.
+- **Limits.** These empirical rules were developed on the five public matrices. Additional random seeds probe stability on the same samples. The original input files and masks could not be verified byte-for-byte. GNU Octave 9.4.0 was tested with single-threaded OpenBLAS. MATLAB output may differ.
+
+### Validation
+
+| Dataset | GDNMF ACC | NMI | Purity | GD²NMF ACC | NMI | Purity |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| COIL20 | 0.6579 | 0.7737 | 0.6784 | 0.8309 | 0.8758 | 0.8459 |
+| ARface | 0.6444 | 0.8276 | 0.6725 | 0.6678 | 0.8420 | 0.6960 |
+| CMUPIE | 0.9541 | 0.9845 | 0.9602 | 0.9645 | 0.9901 | 0.9705 |
+| Yale | 0.4939 | 0.5454 | 0.5080 | 0.5100 | 0.5623 | 0.5243 |
+| Caltech101-20 | 0.4546 | 0.5266 | 0.7032 | 0.5424 | 0.5812 | 0.7693 |
+
+Over six random seeds, 30/30 mean scores reached the corresponding GDNMF or GD²NMF value in Table 2, versus 26/30 for V9 on these masks. The per-seed count was 175/180. These are point comparisons on public versions of the datasets. The experiment does not rerun competing methods.
+
+The complete semi-supervised fit beat both matched one-side freeze controls on ACC in 10/30 trials and on training loss in 28/30. It exceeded both one-sided **depth** variants on mean ACC for 2/5 datasets. This is mixed evidence for a separate advantage from training both sides.
+
+| Block | Controlled comparison |
+| --- | --- |
+| control | Unmodified V9 |
+| previous | V9 refinement with V10 start and alpha, including all four freeze settings |
+| joint | Full fit, raw and transformed starts, unsupervised fit, permuted observed labels |
+| factor | Repeat the full fit, freeze F and L or R or both, and shorten each chain separately |
+| mu | Replace HALS for W with V9 multiplicative updates |
+| local | Confine the centered supervised derivative to observed columns |
+
+All freeze controls continue to fit H, S and readouts. Shorter chains can change the representation width or initial loss. `factorial.csv` separates both conditional gains and their interaction. An interaction alone does not establish superiority to both individual sides. The sensitivity tests change alpha or contraction separately. The CMUPIE study uses nested random subsets of 20–60 classes in steps of ten and all 68 classes. Across depths 1–5 the final width changes as well. For the extra masked-entry experiment, choose settings on the mean-filled matrix and score the hidden entries of the preprocessed input. These are transductive tests.
+
+### Reproduce V10
+
+Use NumPy and SciPy for data preparation. The summary uses the Python standard library. A short smoke test is `v10_suite('Y','data','smoke',201,'joint')`. Run the complete study from a clean output directory with the commands below.
+
+```sh
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+python3 experiments/prepare_data.py
+octave-cli -qf --eval "addpath experiments; test_v9; test_v10"
+python3 experiments/test_v10_summary.py
+octave-cli -qf --eval "addpath experiments; run_v10('data','v10_runs')"
+octave-cli -qf --eval "addpath experiments; for key={'Y','O','P27','C','AR'}, v10_holdout(key{1},'data','held'); v10_holdout(key{1},'data','held9',201:206,'control'); v10_timing(key{1},'data','timing'); end"
+octave-cli -qf --eval "addpath experiments; v10_structure('data','structure'); v10_sensitivity('O','data','sensitivity'); v10_sensitivity('C','data','sensitivity')"
+python3 experiments/v10_summary.py v10_runs --held held --control-held held9 --timing timing --structure structure --sensitivity sensitivity --out v10_results
+```
+
+Seeds 201–206 share the label masks, model initialization seeds and ten k-means++ starts across controls. The label set is the first ceiling of 10% of a random permutation. Scores average all starts and then all seeds, without a best-run selection. ACC, arithmetic NMI and purity use all samples. `free_acc` rematches clusters on unobserved columns and `head_acc` scores class predictions directly there. Timing alternates the two versions after warm-up and includes one pretraining per standalone fit. It excludes input preparation and clustering.
+
 ## V9 · Balanced refinement without spectral initialization
 
 Start with `gdnmf_v9_config(X,K)`. This experimental solver keeps the two nonlinear chains, square activation, observed-label mask and objectives (7) and (10). It uses a different optimizer and initialization schedule from the paper. It does not build a graph, perform an eigendecomposition, append class scores to the representation or need a dataset name. Earlier solvers remain available.

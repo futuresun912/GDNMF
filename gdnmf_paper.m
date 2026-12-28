@@ -8,7 +8,8 @@ function [H,m]=gdnmf_paper(X,idx,labels,K,o,a)
 if nargin<5, o=gdnmf_paper_config(); end
 validateattributes(X,{'numeric'},{'2d','nonempty','real','finite','nonnegative','nonsparse'});
 [p,n]=size(X);
-for key={'calibrate','safeguard','accurate','flush_readouts','compact','balance_start','split_steps','freeze_left','freeze_right','balance_gradient'}
+for key={'calibrate','safeguard','accurate','flush_readouts','compact','balance_start','split_steps','freeze_left','freeze_right','balance_gradient', ...
+        'fast_products','contract_start','local_only'}
     if ~isfield(o,key{1}), o.(key{1})=false; end
     validateattributes(o.(key{1}),{'logical'},{'scalar'});
 end
@@ -16,6 +17,15 @@ assert(~o.split_steps || o.safeguard,'Split steps require the readout safeguard.
 if o.balance_gradient
     assert(o.safeguard && ~o.split_steps, ...
         'Balanced directions require safeguarded joint updates.');
+end
+if ~isfield(o,'hals'), o.hals=0; end
+validateattributes(o.hals,{'numeric'},{'scalar','finite','nonnegative','integer'});
+assert(o.hals==0 || o.safeguard,'HALS requires the readout safeguard.');
+assert(~(o.contract_start && o.balance_start),'Select only one start transformation.');
+side=.5; cap=.08;
+if isfield(o,'transfer_scale')
+    validateattributes(o.transfer_scale,{'numeric'},{'scalar','finite','real','positive'});
+    assert(o.balance_gradient,'Transfer requires balanced directions.');
 end
 if isfield(o,'head_steps')
     validateattributes(o.head_steps,{'numeric'},{'scalar','positive','integer','finite'});
@@ -62,7 +72,15 @@ assert(isequal(a.input,X),'Pretraining data or column order changed.');
 state=rng; restore=onCleanup(@()rng(state)); %#ok<NASGU>
 rng(mod(double(o.seed)+100003,2^32),'twister');
 M.branch=o.branch; M.H=a.G{o.right};
-if o.balance_start
+if o.hals>0, M.hals=o.hals; end
+if o.local_only, M.local_only=true; end
+if isfield(o,'transfer_scale') && ~isempty(idx)
+    M.transfer_scale=o.transfer_scale;
+    side=.1; cap=o.step;
+end
+if o.contract_start
+    M.H=gdnmf_contract_start(X,M.H);
+elseif o.balance_start
     % Initialization only. The fitted code is never rescaled for scoring.
     s=sqrt(sum(M.H.^2,1));
     keep=s>0;
@@ -84,8 +102,13 @@ if o.accurate, M.accurate=true; end
 if o.compact, M.compact=true; end
 if o.flush_readouts, M.flush_readouts=true; end
 if o.safeguard, M.reuse=true; end
+start=[];
 if o.calibrate
-    M=gdnmf_calibrate(M,X,idx,Y);
+    if isfield(o,'fast_products') && o.fast_products
+        [M,start]=gdnmf_calibrate(M,X,idx,Y);
+    else
+        M=gdnmf_calibrate(M,X,idx,Y);
+    end
 else
     % Draw in a fixed order so common readouts match in branch ablations.
     r=size(M.H,1);
@@ -102,7 +125,8 @@ else
         if ~strcmp(o.branch,'deep'), M.V=zeros(0,r,o.precision); end
     end
 end
-[f,~,c]=gdnmf_objective(M,X,idx,Y,o.alpha,[],true);
+[f,~,c]=gdnmf_objective(M,X,idx,Y,o.alpha,start,true);
+start=[];
 assert(isfinite(f),'Nonfinite initial loss.');
 history=zeros(o.max_iter+1,3); steps=zeros(o.max_iter,1);
 history(1,:)=[f c.reconstruction c.supervision];
@@ -150,13 +174,13 @@ for t=1:o.max_iter
     if o.balance_gradient && ~isempty(M.F) && ~isempty(idx)
         % Each factor participates in the same deep product. Keep their
         % individual trust radii smaller than that of the shared code.
-        D.S=.5*D.S;
+        D.S=side*D.S;
         if ~o.freeze_left
-            D.F=.5*D.F;
-            for j=1:numel(D.L), D.L{j}=.5*D.L{j}; end
+            D.F=side*D.F;
+            for j=1:numel(D.L), D.L{j}=side*D.L{j}; end
         end
         if ~o.freeze_right
-            for j=1:numel(D.R), D.R{j}=.5*D.R{j}; end
+            for j=1:numel(D.R), D.R{j}=side*D.R{j}; end
         end
     end
     % Retain only G1 on a possible full rollback. Split mode needs
@@ -189,7 +213,7 @@ for t=1:o.max_iter
     rel=(base-g)/max(base,eps); M=T; c=next; f=g;
     count=t; history(t+1,:)=[f c.reconstruction c.supervision];
     if rel<o.tol, reason='tolerance'; break; end
-    step=min(.08,step*1.2);
+    step=min(cap,step*1.2);
 end
 H=M.H;
 if nargout>1
