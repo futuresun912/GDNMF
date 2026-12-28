@@ -4,6 +4,87 @@ MATLAB / GNU Octave implementation of **Generalized Discriminative Deep Non-Nega
 
 [Paper](https://ijcai.org/proceedings/2023/0499.pdf) · [DOI](https://doi.org/10.24963/ijcai.2023/499) · [Original implementation and supplement](https://github.com/Gabrielx0098/GD2NMF/tree/36c52295572d95959acab2271d5b31e1c63c833a)
 
+Use **V5** for the two-stage algorithm in Sections 4 and 5. The default `gdnmf_paper` uses random NMF initialization, separate layer widths, the square activation, and the actual final code for clustering. The optional feature initialization and the earlier versions below are separate experiments.
+
+## V5 quick start
+
+Prepare the public data with `python3 experiments/prepare_data.py --only Y` or supply a nonnegative features-by-samples matrix. Use a known class count and one class ID in 1..K per observed column. Unsupervised training requires no labels.
+
+```matlab
+addpath experiments
+test_paper
+load data/Y.mat
+K = max(y);
+rng(151001,'twister')
+p = randperm(size(X,2));
+idx = p(1:ceil(.1*numel(p)));
+o = gdnmf_paper_config();
+o.seed = 161001;
+a = gdnmf_pretrain(X,o);
+[Hu,mu] = gdnmf_paper(X,[],[],K,o,a);
+[H,m] = gdnmf_paper(X,idx,y(idx),K,o,a);
+[score,details] = gdnmf_evaluate(H,y,K,10,171001,idx,96);
+```
+
+Omit the last argument to pretrain within each fit. A cache keeps the input for an exact check of values and column order. Reuse it across label splits and shorter prefix models with identical data, decay and precision. The cache determines the pretraining options, including its seed. Keep independent caches when testing initialization variability.
+
+### Equation mapping
+
+- **Pretraining (11)–(16).** As in the authors' `initialize.m`, first factor X into F1 and B, then B into S1 and G1. Factor the elementwise square roots of successive F and G by alternating multiplicative updates (MU). The first width is `ceil(r*min(size(X)))`. Reapply the ceiling to r times the previous width at each layer, with no lower bound at K.
+- **Objectives (7) and (10).** Reconstruct X with F1 S1 G1 + W Gm. Add the squared error of U G1 + V Gm only on observed columns, weighted by alpha. Empty indices or zero alpha disable supervision. The solver never receives the remaining targets. Fit all columns transductively.
+- **Fine-tuning (18)–(26).** Differentiate F, S, G and both chains at one iterate. Recompute all nonlinear layers at each trial, then update W, U and V by MU, using the new U in the V denominator. Retain nonnegative parameters. `test_paper` checks the pretraining factors, a full update, explicit dense masks, branch ablations, both precisions and invalid caches.
+- **Implementation choices.** The upstream release lacks a complete projected-gradient helper and original scoring routine. We scale each feasible gradient by its parameter norm divided by the gradient norm, project to the nonnegative orthant and backtrack on the joint objective. The initial step is 0.01. Default single precision, an epsilon in MU denominators, and zeroing pretraining factors below the square root of the smallest positive normal value reduce cost and numerical problems. Use `o.precision='double'` for higher precision. Numerical paths can vary with BLAS and runtime.
+- **Efficiency.** Pretraining reuses Gram products for the next update and the residual norm, with a direct fallback near cancellation. Observed columns replace the dense mask throughout. `time_paper` alternates two orders and compares one MU sweep plus its stopping statistic with the direct matrix products. It checks both factors and measures loss errors against a separate double residual outside the timers. These timings describe one kernel, excluding clustering and other training stages.
+
+### Reproduce V5
+
+Requires Python 3.8+, NumPy and SciPy for public data preparation. The summary uses only the standard library. Run from the repository root in a fresh output directory.
+
+```sh
+python3 experiments/prepare_data.py
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+octave-cli -qf --eval "addpath experiments; test_gdnmf; test_v2; test_v3; test_v4; test_paper"
+octave-cli -qf --eval "addpath experiments; run_paper('data','paper_runs')"
+python3 experiments/paper_summary.py paper_runs --out paper_results
+octave-cli -qf --eval "addpath experiments; time_paper('data','paper_time.csv',6); paper_permutation('data','permutation.csv'); paper_grid('Y','data','sensitivity')"
+```
+
+The MATLAB function calls also work individually. For example, run `paper_suite('Y','paper')` for only the Yale main comparison. Run `paper_grid` for one dataset at a time to score all five decay rates, each with zero and the six published positive alpha values. It trains two layers directly. The main suite pretrains five layers on both sides and shares prefixes for paired comparisons. Extra draws for left layers therefore change the random right initialization relative to a standalone two-layer call.
+
+| Study | Protocol |
+| --- | --- |
+| paper | Global maximum scaling, random MU, depth 2, r = 0.3, alpha = 100 for GD²NMF, 300 steps per subproblem and 300 refinement steps at most, relative tolerance 1e-4. This fixed setting comes from Fig. R4. Table 2 does not specify a unique setting per dataset. |
+| structure | Same prefixes on Yale, COIL20 and CMUPIE. Up to 12 steps of refinement. Compare full, basis-only, feature-only, shallow, deep, depths 1–5 and both layers of the unsupervised fit. Changing depth also changes width. |
+| subset | CMUPIE nested subsets of 10 to 60 classes (seed 150071), full versus shallow and deep, with caps of 40 and 12. |
+| ratios | CMUPIE nested 10–40% masks, same caps as structure. The supplement's Table R2 has distinct NMI references. SGDNMF values in the summary are published comparisons only. |
+| warm | Optional V4 feature initializer, 3 seeds, 8 MU steps per subproblem and 8 refinement steps at most. Normalize X by column L1 norms then global maximum. Use r = 0.5 on Yale and ARface, 0.3 elsewhere. Track the seed, pretraining and both final models separately. |
+| warm_raw | Same 3 seeds and short budget as warm. Keep the global maximum scaling of paper and use r = 0.3 throughout. |
+| scale, raw_short | First split controls with random initial coefficients and the same settings as warm and warm_raw respectively. |
+| warm_check, warm_ratios, alpha_demo | First-split warm ablations and CMUPIE ratios at alpha = 100. Alpha_demo repeats warm semi-supervision at alpha = 0.1 for all 3 seeds. |
+
+To try the short-budget warm_raw experiment with the same X, K and idx as the quick start, use the following calls. Replace the dataset ID when changing benchmarks.
+
+```matlab
+o = gdnmf_paper_config();
+o.seed = 161001;
+o.pre_iter = 8;
+o.max_iter = 8;
+H0 = paper_seed(X,K,'Y',o);
+a = gdnmf_pretrain(X,o,H0);
+[Hu,mu] = gdnmf_paper(X,[],[],K,o,a);
+[H,m] = gdnmf_paper(X,idx,y(idx),K,o,a);
+[score,details] = gdnmf_evaluate(H,y,K,10,171001,idx,96);
+```
+
+**Attribution.** `paper_seed` computes an optional initialization from X and K only, using dataset-specific V4 maps developed on these benchmarks. It repeats and rescales rows or compresses with an SVD to match the last right width. CMUPIE additionally cubes and normalizes the columns. The feature seed is fixed across splits and initializes only the final right NMF coefficients. All factors are trained afterwards. The fitting objectives and clustering procedure stay the same. Compare against the seed itself before attributing any gains to deep learning. `paper_permutation` reorders CMUPIE before initialization and verifies that a separate permutation of scoring labels leaves all cluster assignments unchanged.
+
+**Evaluation.** The split, fitting and scoring seeds are 151000, 161000 and 171000 plus the seed index. Reserve a random ceiling of 10% of columns for labels unless varying the ratio. Report all ten k-means++ starts on Gm for each fitted model. Metrics are Hungarian ACC, arithmetic NMI and micro purity. The auxiliary `free_*` columns rematch clusters on the same reserved mask's complement, including for unsupervised controls. `layer1` reuses the unsupervised fit. Shared pretraining times and step counts include all computed layers and repeat in dependent rows. Count them once. The seed-only row carries metadata from the associated run.
+
+**Interpretation.** `paper_summary.py` checks completeness, ranks, label budgets, loss components, restarts and metric bounds before writing per-fit means, paired model-minus-control differences, Table 2 gaps and a separate R2 comparison. It compares unrounded means and reports seed counts and between-seed deviations. The original file hashes, split indices and exact metric conventions are unavailable. In particular some published purities are below ACC, which is impossible for micro purity with the same assignments. See the data notes below. Matching a printed value is descriptive and does not establish statistical superiority.
+
+## Earlier implementations
+
+
 The MATLAB / Octave solvers optimize the two-sided square-activation objective in equations (7) and (10). **V4** adds compact prototype embeddings, class-invariant supervision and transductive head predictions. **V3** uses a spherical dictionary and can train without a sample graph or any labels in the starting codes. **V2** uses a graph that can be cached. **V1** retains the random-start implementation. All versions accept compact supervised targets, with one observed class ID per index.
 
 ## V4 quick start
@@ -193,7 +274,21 @@ Each cell gives **ACC / NMI / purity**. Each result averages five fits and ten i
 
 All 30 enhanced means exceed the corresponding printed values for the two proposed methods. Several qualifications matter.
 
-- **Attribution.** Clustering the warm start alone already exceeds all 30 targets. On COIL20 the full semi-supervised approach improves ACC from .8092 at initialization to .8224. On ARface the same comparison falls from .7511 to .7024. The mean objective decrease during fine-tuning is 29.55% across 50 main fits. Reconstruction and clustering quality are separate outcomes.
+- To try the short-budget warm_raw experiment with the same X, K and idx as the quick start, use the following calls. Replace the dataset ID when changing benchmarks.
+
+```matlab
+o = gdnmf_paper_config();
+o.seed = 161001;
+o.pre_iter = 8;
+o.max_iter = 8;
+H0 = paper_seed(X,K,'Y',o);
+a = gdnmf_pretrain(X,o,H0);
+[Hu,mu] = gdnmf_paper(X,[],[],K,o,a);
+[H,m] = gdnmf_paper(X,idx,y(idx),K,o,a);
+[score,details] = gdnmf_evaluate(H,y,K,10,171001,idx,96);
+```
+
+**Attribution.** Clustering the warm start alone already exceeds all 30 targets. On COIL20 the full semi-supervised approach improves ACC from .8092 at initialization to .8224. On ARface the same comparison falls from .7511 to .7024. The mean objective decrease during fine-tuning is 29.55% across 50 main fits. Reconstruction and clustering quality are separate outcomes.
 - **Supervision.** Semi-supervised ACC improves on COIL20, Caltech101-20 and slightly on ARface. It drops on Yale and CMUPIE. The full approach trails the best published semi-supervised COIL20 ACC (.8472). Architectural ablations and depth results are in [summary.csv](experiments/summary.csv). The data do not establish universal superiority of two layers, both branches or soft constraints.
 - **Protocol.** Presets were developed on the same benchmark families, including exploratory clustering comparisons. These are descriptive transductive experiments. They do not estimate out-of-sample performance. All data appear in the reconstruction term. Only the randomly chosen ceiling of 10% of labels enters a supervised fit. Different initializations and the public data versions can change scores.
 - **Metrics.** ACC uses maximum-weight one-to-one assignment. NMI uses the arithmetic entropy mean. Micro purity sums the largest class count per cluster and divides by sample count. This implies purity ≥ ACC. Some printed cells violate this bound. The original evaluation helper is missing, so comparisons to those numbers are numerical only.
