@@ -4,128 +4,138 @@ MATLAB / GNU Octave implementation of **Generalized Discriminative Deep Non-Nega
 
 [Paper](https://ijcai.org/proceedings/2023/0499.pdf) · [DOI](https://doi.org/10.24963/ijcai.2023/499) · [Original implementation and supplement](https://github.com/Gabrielx0098/GD2NMF/tree/36c52295572d95959acab2271d5b31e1c63c833a)
 
-## Quick start
+## Getting started
 
-V14 fits nonnegative random factors, then takes three safeguarded joint steps. Both the nonlinear basis and feature chains are trainable. K-means uses the final H alone. No spectral initialization is used. The model retains the shallow term, square activations, label mask and objectives of Eqs. (7) and (10). Pretraining and optimization differ from the released routines. For the paper-oriented settings see `gdnmf_paper_config()`.
+V15 keeps the nonnegative two-sided factorization, squared activations, shallow term, observed-label mask and losses in Eqs. (7) and (10). It changes the optimization and initialization compared with the authors' routines. Both chains remain trainable. The solver uses no spectral initialization. Clustering uses the final H alone.
 
-From the repository root run `python3 experiments/prepare_data.py --only Y`. Columns of X are samples. The solver receives only the labels at J. One label-free cache can serve both fits on exactly the same X.
+Run `python3 experiments/prepare_data.py --only Y` from the repository root. The matrix X holds samples in columns. Supply only the labels at J.
 
-```matlab
+~~~matlab
 addpath experiments
 load data/Y.mat
 K = 15;
-seed = 321;
+seed = 501;
 rng(151000+seed,'twister')
-order = randperm(size(X,2));
-J = order(1:ceil(.1*size(X,2)));
-o = gdnmf_v14_config(X,K);
+perm = randperm(size(X,2));
+q = ceil(.1*size(X,2));
+J = perm(1:q);
+o = gdnmf_v15_config(X,K);
 o.seed = 161000+seed;
 a = gdnmf_pretrain(X,o);
 [H,m] = gdnmf_paper(X,J,y(J),K,o,a);
-[Hu,mu] = gdnmf_paper(X,[],[],K,o,a);
 scores = gdnmf_evaluate(H,y,K,10,171000+seed,J,96)
-```
+~~~
 
-Use `gdnmf_v14_config(X,K,'parallel')` to skip the first-sweep predictor. Both sides still train. The name describes how the trial is formed. It does not enable extra CPU threads.
+For another mask at the same pretraining seed, batch the fits. The first call below also requests an unsupervised model. The optional cache `a` requires identical X, column order, precision and pretraining settings. Omit it to pretrain once inside the batch.
 
-| Profile | Purpose |
-| --- | --- |
-| `joint` (default) | Test the effect of updating the transforms before calculating the code direction |
-| `parallel` | Same initialization and radii. Compute all block directions at one common iterate |
-| `matched` | Apply V14 refinement to V13 pretraining |
-| `lean` | Halve the pretraining sweep limits, rounding up, and retain three refinement sweeps |
-| `contrast` | Optional fourth-root warm-up for tall matrices with root warm-up enabled. See Yale below |
+~~~matlab
+J2 = perm(q+1:2*q);
+[Hs,models] = gdnmf_paper(X,{[],J,J2},{[],y(J),y(J2)},K,o,a);
+assert(isequal(Hs{2},H))
+~~~
 
-[Previous V13 implementation and results](https://github.com/futuresun912/GDNMF/tree/f1ffc371bd7286567fc13c76de84daa9b5089e10) · [V12](https://github.com/futuresun912/GDNMF/tree/709e960665ed5fdfbe817ef014d9fa05aef78ab5) · [Earlier versions](HISTORY.md)
+The batch holds the initial transform products, reconstruction residual and its three large gradient products in memory. Each mask gets fresh U and V, its own supervised gradient and an independent line search. The cache is local to one call. Separate calls can use less peak memory. Use distinct pretraining seeds in separate calls when measuring initialization variability.
 
-## Changes to the solver
+## Optimizer changes
 
-**First-sweep prediction.** In the semi-supervised model, form a temporary nonnegative step on F, L, S and R while keeping H fixed. Honor the freeze mask. Backpropagate from that state to H, skipping the unused transform derivatives and their large residual product. This lets both transforms influence H on the first sweep even when the accepted step sizes are synchronized. Fall back to the old direction if the predicted loss is nonfinite or the direction fails the descent test at the original iterate. The pilot radius stays at the initial step even during replay. Only the subsequent backtracked joint trial can be accepted. The original loss must also pass a second check after readout updates. The pilot is an optimization heuristic and leaves the objective unchanged.
+1. **Step recovery.** A rejected supervised proposal tries up to four successive reductions by 0.8 before halving. The next sweep starts at least at the initial radius, within its configured cap. A scheduled replay still takes precedence. The joint objective must decrease or stay unchanged before and after the readout update.
+2. **Residual similarity.** The kernel that mixes observed label gradients uses a second cosine logit. At each iterate, let E be the deep plus shallow reconstruction minus X and A the effective deep basis. The extra view is centered across samples. Its weight and definition depend only on pre-existing input regimes. Sparse inputs use A' E with weight 6, equal-energy inputs with contracted starts use E with weight 6, and the remaining inputs use the reconstruction gradient of H with weight 1 (2 for tall matrices). The sparse path reuses the product already computed in backpropagation. The view affects proposals only. No unobserved label enters fitting.
+3. **Controls.** `gdnmf_v15_config(X,K,'restart')` uses step recovery alone. The `'metric'` option uses only the extra cosine. The default `'joint'` enables both. The experimental `'tangent'` option additionally projects transform directions. All four start from the V14 parallel factors. Unsupervised results are shared, since neither change applies without labels. `gdnmf_paper_config()` provides the earlier paper-oriented settings.
 
-**Gradient balance.** For the sharp uncentered cosine regime inherited from V13, multiply the relative radii of S, F/L and R by 1.5 and increase the ratio of transferred to reconstruction direction norms from 10 to 18 before projection. The centered regime retains its prior settings. These choices are empirical. They depend on input statistics and are fixed across freeze masks. The supervised gradient uses observed labels only.
+[Previous V14 code and validation](https://github.com/futuresun912/GDNMF/tree/ce83ec4e9d76384f865c5938f66014a91e7241c4) · [V13](https://github.com/futuresun912/GDNMF/tree/f1ffc371bd7286567fc13c76de84daa9b5089e10) · [History](HISTORY.md)
 
-**Initialization.** When root warm-up is active on tall input, center the square-root features, apply a Gaussian random projection, subtract each projected column's minimum and rescale. This initializes the first coefficient matrix. A supplied seed takes priority and degenerate sketches fall back to random coefficients. For other root warm-ups, use three pretraining sweeps and keep the last right subproblem at four. The joint solver still fits the original X. A cache must use exactly the same data, order and intended initialization. Build a new cache when changing the pretraining profile.
+## Paired validation on five public matrices
 
-## Results on five public matrices
+Six seeds (501–506) per dataset, 10% of columns labeled with the count rounded up. We score every representation using the mean of ten k-means++ starts. ACC uses optimal matching, NMI uses arithmetic normalization, and purity is micro-averaged. Overall metrics include all columns. Unlabeled ACC separately rematches on the remaining columns. Both are transductive. Each dataset has equal weight.
 
-The main comparison uses the same six seeds (321–326) across versions. We sample 10% of columns for labels, rounding up. Each representation is scored with the mean over all ten k-means++ runs. ACC uses optimal matching, NMI uses arithmetic normalization, and purity is micro-averaged. The main metrics cover all columns. The free scores rematch clusters on unlabeled columns only. Both measurements are transductive.
+| Solver | Unsupervised ACC | Semi ACC | Semi NMI | Semi purity | Unlabeled ACC | Means | Per seed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| V14 parallel | 63.99% | 72.85% | 77.55% | 77.08% | 71.53% | 30/30 | 177/180 |
+| Recovery only | 63.99% | 73.05% | 77.66% | 77.28% | 71.71% | 30/30 | 177/180 |
+| V15 joint | 63.99% | 73.31% | 77.77% | 77.37% | 72.07% | 30/30 | 178/180 |
 
-**Default V14 joint scores**
+The thresholds are the published Table 2 means for GDNMF and GD²NMF. These data have the Table 1 dimensions but exact original files and splits could not be verified. The five datasets informed development. This measures repeatability on known matrices. The six seeds were separate from the development trials. Other algorithms were not rerun.
 
 | Dataset | GDNMF ACC | NMI | Purity | GD²NMF ACC | NMI | Purity |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| COIL20 | 0.6505 | 0.7715 | 0.6753 | 0.8490 | 0.8783 | 0.8615 |
-| ARface | 0.6475 | 0.8290 | 0.6750 | 0.6969 | 0.8483 | 0.7196 |
-| CMUPIE | 0.9514 | 0.9814 | 0.9564 | 0.9686 | 0.9895 | 0.9739 |
-| Yale | 0.4906 | 0.5445 | 0.5049 | 0.5406 | 0.5787 | 0.5538 |
-| Caltech101-20 | 0.4549 | 0.5207 | 0.6995 | 0.6171 | 0.6000 | 0.7791 |
+| COIL20 | 0.6563 | 0.7730 | 0.6788 | 0.8591 | 0.8863 | 0.8719 |
+| ARface | 0.6496 | 0.8309 | 0.6771 | 0.7016 | 0.8491 | 0.7231 |
+| CMUPIE | 0.9456 | 0.9796 | 0.9521 | 0.9597 | 0.9833 | 0.9639 |
+| Yale | 0.4963 | 0.5512 | 0.5118 | 0.5228 | 0.5714 | 0.5360 |
+| Caltech101-20 | 0.4517 | 0.5214 | 0.7001 | 0.6224 | 0.5986 | 0.7739 |
 
-**Profile comparison**. Percentages are dataset means with equal weights. Counts compare against the same methods in Table 2.
+### Does two-sided learning help?
 
-| Profile | Unsupervised ACC | Semi ACC | Semi NMI | Semi purity | Unlabeled ACC | Means | Per mask |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| v13 | 63.97 | 73.26 | 77.72 | 77.49 | 72.08 | 30/30 | 177/180 |
-| matched | 63.97 | 73.15 | 77.62 | 77.42 | 71.94 | 30/30 | 177/180 |
-| joint | 63.90 | 73.44 | 77.90 | 77.76 | 72.19 | 30/30 | 179/180 |
-| parallel | 63.90 | 73.46 | 77.94 | 77.75 | 72.21 | 30/30 | 180/180 |
-| lean | 62.69 | 72.09 | 76.92 | 76.68 | 70.83 | 30/30 | 173/180 |
+Each quartet starts with identical factors and uses a single accepted step sequence. Freezing the left side fixes F and L, freezing the right fixes R. H, S and readouts still train. A win requires beating both single-side controls on the same seed. Differences in ACC are percentage points. Each version chooses its own common sequence.
 
-V14 joint missed Yale NMI at seed 325. Both joint and parallel exceeded the highest reported score among other methods in the same category on 27/30 means. The three remaining gaps were COIL20 unsupervised ACC and NMI and semi-supervised NMI. Competing algorithms were not retrained. The published files and masks could not be verified. The five public matrices match the dimensions of Table 1 and informed development. Additional seeds measure repeatability on these samples.
-
-**Follow-up masks**. The parallel control reached 180/180 in the main comparison. This prompted a separate timing run, freeze study and a check on seeds 451–453. The following results exclude the original six masks.
-
-| Profile | Unsupervised ACC | Semi ACC | Semi NMI | Semi purity | Means | Per mask |
+| Solver | ACC wins | Loss wins | Add left | Add right | vs stronger side | Figure 2 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| v13 | 64.13 | 73.03 | 77.58 | 77.16 | 30/30 | 89/90 |
-| joint | 64.02 | 72.22 | 77.25 | 76.41 | 30/30 | 90/90 |
-| parallel | 64.02 | 72.05 | 77.20 | 76.42 | 30/30 | 90/90 |
+| V14 parallel | 15/30 | 27/30 | +0.334 | +0.212 | -0.100 | 2/6 |
+| V15 joint | 9/30 | 27/30 | +0.082 | -0.054 | -0.515 | 0/6 |
 
-### What changes when both sides learn?
+Figure 2 instead shortens a chain. This also changes starting factors and may change width. The count uses the NMI and purity means on COIL20, Yale and CMUPIE. The following margins compare V15 with the higher of the two shortened-chain means in percentage points.
 
-The last three columns are mean ACC differences in percentage points. The final column subtracts the better single side separately on each mask. This is a stricter comparison than using a single fixed baseline. Synchronized runs fix the accepted step sequence within each quartet. Each profile has its own sequence and the centered regime can adapt its mixing ratio to previous reconstruction progress.
-
-| Profile and step rule | Beats both on ACC | Beats both on loss | Add left | Add right | vs better side |
+| Dataset | Metric | Full | Basis only | Feature only | Margin |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| V13 ordinary | 12/30 | 30/30 | +1.147 | +0.102 | -0.181 |
-| Joint ordinary | 12/30 | 30/30 | +1.606 | +0.517 | +0.284 |
-| Parallel ordinary | 17/30 | 30/30 | +2.093 | +1.049 | +0.614 |
-| V13 synchronized | 7/30 | 30/30 | -0.024 | -0.077 | -0.438 |
-| Joint synchronized | 11/30 | 27/30 | +0.031 | +0.116 | -0.301 |
-| Parallel synchronized | 11/30 | 27/30 | +0.107 | +0.261 | -0.186 |
+| Yale | NMI | 0.5714 | 0.5405 | 0.5727 | -0.136 |
+| Yale | PURITY | 0.5360 | 0.5023 | 0.5389 | -0.293 |
+| COIL20 | NMI | 0.8863 | 0.8825 | 0.8867 | -0.037 |
+| COIL20 | PURITY | 0.8719 | 0.8656 | 0.8726 | -0.069 |
+| CMUPIE | NMI | 0.9833 | 0.9338 | 0.9846 | -0.129 |
+| CMUPIE | PURITY | 0.9639 | 0.8859 | 0.9665 | -0.254 |
 
-With synchronized steps, V14 joint had lower hidden-entry RMSE than either single-side fit in all 30 trials. The full architecture beat both shorter chains on 1/6 settings plotted in Figure 2. Shortening chains also affects widths and starts. These experiments support a reconstruction benefit and give mixed evidence for clustering.
+### COIL20 stability and attribution
 
-### Training time and stability
+An additional 12 seeds (521–532) separate the effects of step recovery and the residual view. The SD is across seed-level means. All four configurations use the same start and labels for each seed.
 
-The median paired CPU speed ratios relative to V13 were 0.968× for joint, 1.132× for lean and 1.065× for parallel. Joint was slower overall. Parallel was faster in 42/60 pairs in its separate alternating-order run. The three-profile comparison rotates all six orders after warm-up. Each standalone model is charged one pretraining and one refinement. The two objectives share a pretraining clock per profile and seed. Clustering, diagnostics and file I/O are excluded. Concurrent workloads affect timing. Training budgets and final losses vary.
+| Variant | Semi ACC | SD (points) | Minimum | NMI | Purity |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| V14 parallel | 84.51% | 2.96 | 77.93% | 87.70% | 85.61% |
+| Recovery | 85.90% | 2.20 | 83.24% | 88.39% | 86.85% |
+| Metric | 84.01% | 3.39 | 78.04% | 87.65% | 85.35% |
+| V15 joint | 86.22% | 2.54 | 83.50% | 88.82% | 87.25% |
 
-On 40 additional Yale masks (341–380), semi-supervised ACC was 52.04% for V13, 52.14% with prediction only, 51.82% with the sketch alone and 51.98% with both. The sketch did not reliably improve stability. On a separate follow-up (401–440), fourth-root initialization with five pretraining sweeps gave 51.69% ACC with SD 2.10 points, compared to 52.22% with SD 2.73 for V13. At the same shorter budget with only square-root compression, ACC was 51.47% with SD 2.59. The alternative trades mean performance for lower observed variability.
+In a stricter follow-up on the six primary COIL20 seeds we fixed the steps across both versions and all four freeze masks, starting at 0.20 and shrinking to a common feasible path before scoring. ACC was 81.97% for V14 and 80.98% for V15. V15 beat both single-side variants on loss in 6/6 trials and on ACC in 1/6. Improved stability under the usual line search does not establish an independent clustering benefit of two-sided updates.
 
-## Reproduce V14
+### Follow-up on the Figure 2 datasets
 
-Use a fresh output directory. The reference runs used GNU Octave 9.4.0 and Python 3.12 on Linux with single-threaded OpenBLAS. MATLAB has not been tested. Data preparation needs NumPy and SciPy. Aggregation uses the Python standard library.
+The main results motivated a separate test on seeds 551–556. The optional tangent profile removes the component of each transform gradient that only rescales basis columns or feature rows. It retains the original direction on a numerically degenerate block. Both versions use the same rule in their full and shortened architectures. This experiment was designed after the primary comparison. It covers only the three Figure 2 datasets and remains separate.
+
+| Profile | Semi ACC | Semi NMI | Semi purity | Figure 2 | Synchronized ACC wins | vs stronger side (pp) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| joint | 78.44% | 81.84% | 79.35% | 2/6 | 9/18 | -0.024 |
+| tangent | 78.28% | 81.70% | 79.23% | 3/6 | 9/18 | -0.065 |
+
+Both the primary study and the follow-up give mixed evidence for clustering. Use the ordinary joint profile for the five-matrix comparison. The tangent profile is experimental.
+
+### Batch timing
+
+We measured two groups of three label masks per dataset with a fixed initialization per group. All methods reuse pretraining. After warming all three methods, we measured them in forward and reverse order. V15 batch and individual V15 calls produced identical codes and model records in all 30 fits. Median paired training CPU speed was 1.144× relative to separate V15 calls and 1.059× relative to separate V14 parallel calls. Batch was faster than cached V15 in 7/10 groups. These ratios include one pretraining per group and exclude k-means and file I/O. Shared host load was variable. This result applies to batches, with no claim about single-fit acceleration.
+
+## Reproduce V15
+
+Use a fresh directory for all outputs. The reference environment used Linux, GNU Octave 9.4.0, single-threaded OpenBLAS and Python 3.12. MATLAB was not tested. Preparing public files requires NumPy and SciPy. Aggregation uses only the Python standard library.
 
 ~~~sh
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
 python3 experiments/prepare_data.py
-octave-cli -qf --eval "addpath experiments; test_v14"
-python3 experiments/test_v14_summary.py
-octave-cli -qf --eval "addpath experiments; run_v14('data','v14')"
-python3 experiments/v14_summary.py v14/runs --held v14/hidden --clocks v14/timing --parallel v14/parallel_timing --stability v14/stability --contrast v14/contrast --confirmation v14/confirmation --out v14/results
+octave-cli -qf --eval "addpath experiments; test_v15"
+python3 experiments/test_v15_summary.py
+octave-cli -qf --eval "addpath experiments; run_v15('data','v15')"
+python3 experiments/v15_summary.py v15/runs --stress v15/stress --cross v15/cross --clocks v15/clock --out v15/results
 ~~~
 
-For a small smoke test after preparing Yale, run `v14_suite('Y','data','smoke',321,'primary')` with experiments on the path. Keep smoke results separate. Use the third argument of `run_v14` to split by dataset, e.g. `{'Y','O'}`. Aggregate after all five finish.
+Test one dataset first with `v15_suite('Y','data','smoke',501,'v15')`. Keep that folder separate. To split work, use the third argument of `run_v15`, for example `{'Y','O'}`. Aggregate only after all five finish.
 
-| Result files | Contents |
+| Output | Contents |
 | --- | --- |
-| `table2.csv`, `fits.csv`, `pairs.csv` | Same-method paper targets, all fits, differences and diagnostic costs |
-| `factorial.csv`, `effects.csv`, `schedules.csv` | Ordinary and equal-step quartets for V13, V14 joint and parallel. A left freeze fixes F and L, a right freeze fixes R. H, S and readouts remain trainable |
-| `figure2.csv` | Shortened architectures with the plotted flag marking the six NMI and purity comparisons |
-| `hidden.csv` | Joint profile after hiding about 10% of entries and filling with visible row means. Scoring uses only hidden values |
-| `replay.csv`, `timed_pairs.csv`, `timing.csv` | Three-profile timing and matched control. The latter reuses V13 pretraining and carries no standalone clock |
-| `parallel_timing.csv` | Separate alternating-order V13 and parallel measurements |
-| `stability.csv`, `contrast.csv` | Two additional Yale studies with disjoint seeds |
-| `confirmation.csv`, `extra_table2.csv` | Separate follow-up on seeds 451–453 |
+| fits, table2, pairs | All fitted models, paper targets and paired differences including an unobserved-only rematch |
+| figure2 | Two shortened architectures with the six published panel entries flagged |
+| factorial, effects, schedules | Paired single-side and double freezes within each version, including shared steps |
+| coil_fits, coil_stability | Twelve extra masks, four variants with the same pretraining and clustering starts |
+| cross_fits, cross_effects | One common schedule across both versions and all four freeze patterns on COIL20 |
+| geometry_fits, geometry_figure2, geometry_schedules, geometry_effects | Independent seed comparison of the joint and tangent profiles on the three Figure 2 datasets |
+| timing | Two three-mask workloads per dataset, with the order reversed |
 
 ## Citation
 

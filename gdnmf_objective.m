@@ -26,6 +26,14 @@ if nargin<6 || isempty(cache)
                M.hals>0 && strcmp(M.branch,'both'),'Invalid HALS trial.');
     end
     [cache,M]=forward(M,X,idx,Y,alpha,updateMU,trial);
+elseif isfield(cache,'refresh_labels')
+    assert(forwardOnly && ~updateMU && strcmp(M.branch,'both') && M.accurate);
+    cache=rmfield(cache,'refresh_labels');
+    residual=M.U*cache.G{1}(:,idx)-Y;
+    residual=residual+M.V*M.H(:,idx);
+    cache.supervision=.5*double(alpha)*squared(residual,isfield(M,'compact') && M.compact);
+    cache.loss=cache.reconstruction+cache.supervision;
+    cache.B=alpha*residual;
 elseif isfield(cache,'calibrated')
     assert(~updateMU);
     cache=residuals(M,rmfield(cache,'calibrated'),X,idx,Y,alpha);
@@ -47,7 +55,7 @@ E=cache.E; B=cache.B;
 F=cache.F; G=cache.G;
 if ~strcmp(M.branch,'shallow')
     if ~codeOnly
-        J=E*G{1}';
+        if isfield(cache,'J'), J=cache.J; else, J=E*G{1}'; end
         if shared, d.S=F{1}'*J; end
     end
     if chains && ~(encoderOnly && isfield(M,'fixedF'))
@@ -60,7 +68,12 @@ if ~strcmp(M.branch,'shallow')
         d.F=a;
     end
     if ~shared && isempty(M.R), return; end
-    b=cache.A'*E;
+    if isfield(cache,'B0'), b=cache.B0; else, b=cache.A'*E; end
+    % Retain the reconstruction derivative w.r.t. G1 before adding
+    % supervision. This product is already required by backpropagation.
+    if encoderOnly && isfield(M,'residual_view') && strcmp(M.residual_view,'basis')
+        cache.basis_error=b;
+    end
     if ~isempty(idx)
         if encoderOnly, d.U=[]; else, d.U=B*G{1}(:,idx)'; end
         b(:,idx)=b(:,idx)+M.U'*B;
@@ -76,7 +89,7 @@ else
 end
 if ~strcmp(M.branch,'deep')
     if encoderOnly, d.W=[]; else, d.W=E*M.H'; end
-    b=b+M.W'*E;
+    if isfield(cache,'W0'), b=b+cache.W0; else, b=b+M.W'*E; end
     if ~isempty(idx)
         if encoderOnly, d.V=[]; else, d.V=B*M.H(:,idx)'; end
         b(:,idx)=b(:,idx)+M.V'*B;

@@ -5,7 +5,40 @@ function [H,m]=gdnmf_paper(X,idx,labels,K,o,a)
 %   must be computed on exactly X, in the same order and precision.
 %   gdnmf_v6_config enables deterministic readouts and two descent checks.
 %   Shorter prefixes of the two chains support paired ablations.
+%   For V15 with a fixed seed use equally shaped cell arrays of masks
+%   and labels to fit multiple models from one label-free start. H,m
+%   then have the same cell shape. No memo survives this invocation.
 if nargin<5, o=gdnmf_paper_config(); end
+if nargin<6, a=[]; end
+if ~iscell(idx) && ~iscell(labels)
+    if nargout>1
+        [H,m]=solve(X,idx,labels,K,o,a,[]);
+    else
+        H=solve(X,idx,labels,K,o,a,[]);
+    end
+    return
+end
+assert(iscell(idx) && iscell(labels) && isequal(size(idx),size(labels)) && ~isempty(idx), ...
+    'Supply matching nonempty cells of masks and observed labels.');
+assert(isfield(o,'recover_step') && o.calibrate && o.safeguard && o.accurate && ...
+    o.balance_gradient && ~o.split_steps && strcmp(o.branch,'both'), ...
+    'Batch fitting requires the calibrated V15 joint solver.');
+if isempty(a), a=gdnmf_pretrain(X,o); end
+H=cell(size(idx)); m=cell(size(idx)); memo=[];
+for i=1:numel(idx)
+    if i==1 && numel(idx)>1
+        [H{i},model,memo]=solve(X,idx{i},labels{i},K,o,a,[]);
+        if nargout>1, m{i}=model; end
+        clear model
+    elseif nargout>1
+        [H{i},m{i}]=solve(X,idx{i},labels{i},K,o,a,memo);
+    else
+        H{i}=solve(X,idx{i},labels{i},K,o,a,memo);
+    end
+end
+end
+
+function [H,m,memo]=solve(X,idx,labels,K,o,a,memo)
 validateattributes(X,{'numeric'},{'2d','nonempty','real','finite','nonnegative','nonsparse'});
 [p,n]=size(X);
 for key={'calibrate','safeguard','accurate','flush_readouts','compact','balance_start','split_steps','freeze_left','freeze_right','balance_gradient', ...
@@ -47,6 +80,19 @@ if isfield(o,'predict_chains')
     validateattributes(o.predict_chains,{'logical'},{'scalar'});
     assert(~o.predict_chains || joint,'Prediction requires safeguarded joint steps.');
 end
+if isfield(o,'tangent_chains')
+    validateattributes(o.tangent_chains,{'logical'},{'scalar'});
+end
+if isfield(o,'recover_step')
+    validateattributes(o.recover_step,{'logical'},{'scalar'});
+end
+if isfield(o,'residual_view') || isfield(o,'residual_logit')
+    assert(isfield(o,'residual_view') && isfield(o,'residual_logit') && ...
+        isfield(o,'transport') && o.transport(2)==0 && ...
+        any(strcmp(o.residual_view,{'error','basis','code'})), ...
+        'Expected one residual view and code-only base transport.');
+    validateattributes(o.residual_logit,{'numeric'},{'real','scalar','positive','finite'});
+end
 if isfield(o,'schedule')
     validateattributes(o.schedule,{'numeric'},{'vector','real','finite','positive','numel',o.max_iter});
     assert(joint,'Schedule replay requires joint steps.');
@@ -87,12 +133,15 @@ if isempty(idx) || o.alpha==0
 else
     Y=cast(full(sparse(labels,1:numel(idx),1,K,numel(idx))),o.precision);
 end
+if isempty(idx) && isfield(o,'tangent_chains'), o.tangent_chains=false; end
+recover=~isempty(idx) && isfield(o,'recover_step') && o.recover_step;
+assert(~recover || joint,'Step recovery requires joint steps.');
 pool=[];
 if isfield(o,'groups_per_class')
     assert(isfield(o,'transport') && o.calibrate,'Grouping requires canonical observed labels.');
     pool=gdnmf_reference_groups(labels,o.groups_per_class);
 end
-if nargin<6, a=gdnmf_pretrain(X,o); end
+if isempty(a), a=gdnmf_pretrain(X,o); end
 assert(isequal(a.size,[p n]) && a.opts.decay_rate==o.decay_rate && ...
     strcmp(a.opts.precision,o.precision) && numel(a.F)>=o.left && numel(a.G)>=o.right, ...
     'Incompatible pretraining cache.');
@@ -108,6 +157,9 @@ if isfield(o,'transfer_scale') && ~isempty(idx)
     side=.1; cap=o.step;
 end
 if o.row_tangent, M.row_tangent=true; end
+if isfield(o,'residual_view') && ~isempty(idx)
+    M.residual_view=o.residual_view; M.residual_logit=o.residual_logit;
+end
 if o.stream_transfer, M.stream_transfer=true; end
 if isfield(o,'predict_radius'), M.predict_radius=o.predict_radius; end
 radii=[side side side];
@@ -115,7 +167,9 @@ if joint && ~isempty(idx)
     radii=o.radii; cap=o.step_cap;
     assert(o.step<=cap,'Initial step exceeds the configured cap.');
 end
-if o.contract_start
+if ~isempty(memo)
+    M.H=memo.H;
+elseif o.contract_start
     M.H=gdnmf_contract_start(X,M.H);
 elseif o.balance_start
     % Initialization only. The fitted code is never rescaled for scoring.
@@ -148,7 +202,9 @@ if stream && o.safeguard && o.hals>0 && o.accurate && ~o.split_steps && strcmp(o
     trialPart='trial';
 end
 if o.calibrate
-    if stream || (isfield(o,'fast_products') && o.fast_products)
+    if ~isempty(memo)
+        [M,start]=gdnmf_calibrate(M,X,idx,Y,memo);
+    elseif nargout>2 || stream || (isfield(o,'fast_products') && o.fast_products)
         [M,start]=gdnmf_calibrate(M,X,idx,Y);
     else
         M=gdnmf_calibrate(M,X,idx,Y);
@@ -172,6 +228,22 @@ end
 [f,~,c]=gdnmf_objective(M,X,idx,Y,o.alpha,start,true);
 start=[];
 assert(isfinite(f),'Nonfinite initial loss.');
+if nargout>2
+    % Whitelist only label-independent state. At the initial point,
+    % J, B0 and W0 are the same for every mask. Add the supervision
+    % term *after* retrieval, at the current set of observed columns.
+    init=struct();
+    for key={'A','F','G','ZL','ZR','E','reconstruction'}
+        init.(key{1})=c.(key{1});
+    end
+    if o.max_iter>0
+        init.J=c.E*c.G{1}';
+        init.B0=c.A'*c.E;
+        init.W0=M.W'*c.E;
+        c.J=init.J; c.B0=init.B0; c.W0=init.W0;
+    end
+    memo=struct('S',M.S,'W',M.W,'H',M.H,'initial',init);
+end
 history=zeros(o.max_iter+1,3); steps=zeros(o.max_iter,1);
 history(1,:)=[f c.reconstruction c.supervision];
 encoder=zeros(o.max_iter,1);
@@ -214,7 +286,7 @@ for t=1:o.max_iter
     chainLoss(t)=chain;
     part='all';
     if o.split_steps, part='shared'; end
-    [~,D]=gdnmf_objective(M,X,idx,Y,o.alpha,c,false,false,true,part);
+    [~,D,c]=gdnmf_objective(M,X,idx,Y,o.alpha,c,false,false,true,part);
     if ~strcmp(o.branch,'shallow'), D.S=direction(M.S,D.S); end
     if ~o.split_steps, D=chain_direction(M,D,o); end
     if o.balance_gradient && ~isempty(M.F) && ~isempty(idx)
@@ -279,7 +351,9 @@ for t=1:o.max_iter
         end
         if isfinite(g) && g<=chain, accepted=true; break; end
         if o.compact, next=[]; end
-        step=step/2;
+        % A coarse halving can discard a feasible long step. Try four
+        % closer fractions first, then return to geometric halving.
+        if recover && ls<=4, step=.8*step; else, step=step/2; end
     end
     if ~accepted
         if chainSteps(t)==0, reason='line_search'; break; end
@@ -308,6 +382,9 @@ for t=1:o.max_iter
     if rel<o.tol, reason='tolerance'; break; end
     if joint && ~isempty(idx)
         step=min(cap,step*(1+o.rec_growth*max(0,recGain(t))));
+        % Recover ONLY the next proposal. Replay still overwrites the
+        % proposal above and every accepted step must pass the same loss test.
+        if recover, step=max(o.step,step); end
     else
         step=min(cap,step*1.2);
     end
@@ -337,13 +414,31 @@ end
 end
 
 function D=chain_direction(M,D,o)
+tangent=isfield(o,'tangent_chains') && o.tangent_chains;
 if ~o.freeze_left && ~isempty(M.F)
-    D.F=direction(M.F,D.F);
-    for j=1:numel(M.L), D.L{j}=direction(M.L{j},D.L{j}); end
+    D.F=transform_direction(M.F,D.F,tangent,1);
+    for j=1:numel(M.L), D.L{j}=transform_direction(M.L{j},D.L{j},tangent,1); end
 end
 if ~o.freeze_right
-    for j=1:numel(M.R), D.R{j}=direction(M.R{j},D.R{j}); end
+    for j=1:numel(M.R), D.R{j}=transform_direction(M.R{j},D.R{j},tangent,2); end
 end
+end
+
+function g=transform_direction(x,g,tangent,axis)
+% Suppress rescaling of individual basis columns and feature rows.
+% At a zero coordinate the radial term vanishes. Project active entries
+% first, then remove the radial component before radius normalization.
+if tangent
+    g(x==0 & g>0)=0;
+    energy=sum(x.*x,axis);
+    radial=sum(x.*g,axis)./max(energy,realmin(class(x)));
+    z=g-bsxfun(@times,x,radial);
+    % Avoid magnifying roundoff on nearly radial or degenerate blocks.
+    if norm(z,'fro')>sqrt(eps(class(x)))*norm(g,'fro') && dot(z(:),g(:))>0
+        g=z;
+    end
+end
+g=direction(x,g);
 end
 
 function T=chain_trial(T,D,step,o)

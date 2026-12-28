@@ -1,9 +1,18 @@
-function [M,c]=gdnmf_calibrate(M,X,idx,Y)
+function [M,c]=gdnmf_calibrate(M,X,idx,Y,memo)
 %GDNMF_CALIBRATE Initialize readouts before differentiating Eq. (10).
 % Start from constant positive rows and fit by nonnegative MU on the
 % pretrained representation. Scale each branch to the data before adding.
 hasDeep=~strcmp(M.branch,'shallow'); hasLinear=~strcmp(M.branch,'deep');
 H=M.H; share=1/(hasDeep+hasLinear);
+if nargin==5
+    % Private batch start, valid only for identical data, seed and options.
+    assert(hasDeep && hasLinear && nargout==2);
+    M.S=memo.S; M.W=memo.W; c=memo.initial;
+    M.U=share*fit_positive(Y,c.G{1}(:,idx),3);
+    M.V=share*fit_positive(Y,H(:,idx),3);
+    c.refresh_labels=true;
+    return
+end
 % Optionally pass the two unchanged chains to the first objective call.
 if nargout>1
     c.F=cell(1,numel(M.L)+1); c.G=cell(1,numel(M.R)+1);

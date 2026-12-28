@@ -66,6 +66,28 @@ if supNorm>0
             Z=bsxfun(@minus,Z,mean(Z,2));
             if weight>0, deep=bsxfun(@minus,deep,mean(deep,2)); end
         end
+        if isfield(M,'residual_view')
+            % Add a second cosine between centered residuals or their
+            % derivatives. rec excludes the direct observed-label term.
+            % The coefficients act on logits, before the single softmax.
+            switch M.residual_view
+            case 'error'
+                deep=c.E;
+            case 'basis'
+                if strcmp(M.branch,'shallow')
+                    deep=rec;
+                elseif isfield(c,'basis_error')
+                    deep=c.basis_error;
+                else
+                    deep=c.A'*c.E;
+                end
+            case 'code'
+                deep=rec;
+            end
+            deep=bsxfun(@minus,deep,mean(deep,2));
+            policy(1)=policy(1)+M.residual_logit;
+            weight=M.residual_logit/policy(1);
+        end
         stream=isfield(M,'stream_transfer') && M.stream_transfer;
         delta=gdnmf_transfer(Z,idx,v,policy(1),256,deep,weight,pool,stream);
     elseif isfield(M,'local_only') && M.local_only
