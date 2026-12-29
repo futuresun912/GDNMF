@@ -1,11 +1,20 @@
 function gdnmf_paired_trials(id,X,y,K,o,out,seeds,block,names)
-%GDNMF_PAIRED_TRIALS Shared V10–V15 evaluator, with one cache per seed.
+%GDNMF_PAIRED_TRIALS Shared V10–V16 evaluator, with one cache per seed.
 % Call through the version-specific suite to set the study protocol and RNG guard.
 % A cell array of blocks on the same options shares only the verified
-% pretraining cache. Each reported time charges it once. Each block
-% resets its solver state and RNG-seeded clustering calls independently.
+% pretraining cache by default. With o.reuse_full=true, the first
+% full fit in the step search also serves the ordinary semi model
+% when stopping rules permit. Reuse its clustering only for identical
+% codes within this seed. CSV rows charge shared work in full.
 if ~iscell(block), block={block}; names={names}; end
 assert(numel(names)==numel(block) && numel(unique(block))==numel(block));
+sync=ismember(block,{'sync','sync11','sync12','sync13','sync_parallel','sync_joint','sync_tangent','sync16'});
+reuse=false;
+if isfield(o,'reuse_full')
+    validateattributes(o.reuse_full,{'logical'},{'scalar'});
+    reuse=o.reuse_full && any(sync) && ~isfield(o,'schedule') && ...
+        any(cellfun(@(list)any(strcmp(list,'semi')),names(~sync)));
+end
 n=numel(y);
 for seed=seeds
     rng(151000+seed,'twister'); perm=randperm(n); q=ceil(.1*n);
@@ -24,15 +33,21 @@ for seed=seeds
         assert(isempty(a.trace{1}) || a.trace{1}(1)<=a.linear_initial);
         total=total+numel(a.warmup_trace);
     end
-    for z=1:numel(block)
-        run_block(id,X,y,K,o,out,seed,block{z},names{z},a,pre,preCPU,total,J,T,order);
+    shared=[];
+    if reuse
+        [path,items,initial]=v11_common_steps(X,J,y(J),K,o,a);
+        shared=struct('schedule',path,'replay',{items},'initial',initial,'evaluation',[]);
+        clear items initial
     end
+    for z=1:numel(block)
+        shared=run_block(id,X,y,K,o,out,seed,block{z},names{z},a,pre,preCPU,total,J,T,order,sync(z),shared);
+    end
+    clear shared
 end
 end
 
-function run_block(id,X,y,K,o,out,seed,block,names,a,pre,preCPU,total,J,T,order)
+function shared=run_block(id,X,y,K,o,out,seed,block,names,a,pre,preCPU,total,J,T,order,sync,shared)
     n=numel(y); setup=0; damping=o.damping;
-    sync=any(strcmp(block,{'sync','sync11','sync12','sync13','sync_parallel','sync_joint','sync_tangent'}));
     trace=isfield(o,'radii');
     if trace
         path=fullfile(out,'traces');
@@ -45,7 +60,9 @@ function run_block(id,X,y,K,o,out,seed,block,names,a,pre,preCPU,total,J,T,order)
     if sync
         o.tol=0;
         if isfield(o,'schedule'), o=rmfield(o,'schedule'); end
-        if isfield(o,'predict_radius') || strcmp(block,'sync12')
+        if ~isempty(shared)
+            o.schedule=shared.schedule; replay=shared.replay;
+        elseif isfield(o,'predict_radius') || strcmp(block,'sync12')
             [o.schedule,replay]=v11_common_steps(X,J,y(J),K,o,a);
         else
             o.schedule=v11_common_steps(X,J,y(J),K,o,a);
@@ -86,13 +103,18 @@ function run_block(id,X,y,K,o,out,seed,block,names,a,pre,preCPU,total,J,T,order)
             case 'baseline'
                 b=rmfield(b,{'residual_view','residual_logit'}); b.recover_step=false;
             end
-            if isempty(replay)
+            item=[];
+            if ~isempty(replay)
+                assert(any(strcmp(name,{'semi','fixed_left','fixed_right','fixed_both'})));
+                item=replay{1+b.freeze_left+2*b.freeze_right};
+            elseif ~isempty(shared) && strcmp(name,'semi')
+                item=shared.initial;
+            end
+            if isempty(item)
                 ts=cputime; timer=tic;
                 [H,m]=gdnmf_paper(X,I,L,K,b,cache);
                 fit=toc(timer); cpu=cputime-ts;
             else
-                assert(any(strcmp(name,{'semi','fixed_left','fixed_right','fixed_both'})));
-                item=replay{1+b.freeze_left+2*b.freeze_right};
                 m=item.model; H=m.params.H; fit=item.time; cpu=item.cpu;
             end
             h=m.history;
@@ -137,7 +159,13 @@ function run_block(id,X,y,K,o,out,seed,block,names,a,pre,preCPU,total,J,T,order)
             diag=[h(1,1) h(end,:) acc drift sum(m.steps) scale gain reset];
         end
         assert(all(isfinite(H(:))) && all(H(:)>=0));
-        timer=tic; [v,r]=gdnmf_evaluate(H,y,K,10,171000+seed,J,96); ev=toc(timer);
+        canShare=~isempty(shared) && strcmp(name,'semi');
+        if canShare && ~isempty(shared.evaluation) && isequal(H,shared.evaluation.H)
+            e=shared.evaluation; v=e.v; r=e.r; ev=e.time;
+        else
+            timer=tic; [v,r]=gdnmf_evaluate(H,y,K,10,171000+seed,J,96); ev=toc(timer);
+            if canShare, shared.evaluation=struct('H',H,'v',v,'r',r,'time',ev); end
+        end
         for t=1:10
             fprintf(fid,['%s,%s,%s,%d,%d,%d,%d,%g,%g,%d,%g,%d,%d,%s' repmat(',%.12g',1,18) ...
                  ',%d' repmat(',%.12g',1,9) '\n'],id,block,name,seed,n,K,numel(I),b.alpha,b.decay_rate, ...
