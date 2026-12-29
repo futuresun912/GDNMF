@@ -26,6 +26,12 @@ if nargin<6 || isempty(cache)
                M.hals>0 && strcmp(M.branch,'both'),'Invalid HALS trial.');
     end
     [cache,M]=forward(M,X,idx,Y,alpha,updateMU,trial);
+elseif isfield(cache,'predicted_left')
+    % The first joint trial has exactly the predictor's F,L,S. Its H
+    % differs, so rebuild all right activations and both residuals.
+    assert(forwardOnly && ~updateMU && strcmp(M.branch,'both'));
+    cache=right_chain(M,rmfield(cache,'predicted_left'));
+    cache=residuals(M,cache,X,idx,Y,alpha,strcmp(part,'trial'));
 elseif isfield(cache,'refresh_labels')
     assert(forwardOnly && ~updateMU && strcmp(M.branch,'both') && M.accurate);
     cache=rmfield(cache,'refresh_labels');
@@ -100,21 +106,28 @@ end
 
 function [c,M]=forward(M,X,idx,Y,alpha,updateMU,trial)
 % Rebuild the two nonlinear chains. No stale first-layer variables.
-nl=numel(M.L); nr=numel(M.R);
-c.F=cell(1,nl+1); c.G=cell(1,nr+1);
-c.ZL=cell(1,nl); c.ZR=cell(1,nr);
-c.F{end}=M.F; c.G{end}=M.H;
+nl=numel(M.L);
+c.F=cell(1,nl+1);
+c.ZL=cell(1,nl);
+c.F{end}=M.F;
 for i=nl:-1:1
     c.ZL{i}=c.F{i+1}*M.L{i};
     c.F{i}=c.ZL{i}.^2;
 end
+c=right_chain(M,c);
+if ~strcmp(M.branch,'shallow'), c.A=c.F{1}*M.S; end
+if updateMU, M=multiply(M,c,X,idx,Y,alpha); end
+c=residuals(M,c,X,idx,Y,alpha,trial);
+end
+
+function c=right_chain(M,c)
+nr=numel(M.R);
+c.G=cell(1,nr+1); c.ZR=cell(1,nr);
+c.G{end}=M.H;
 for i=nr:-1:1
     c.ZR{i}=M.R{i}*c.G{i+1};
     c.G{i}=c.ZR{i}.^2;
 end
-if ~strcmp(M.branch,'shallow'), c.A=c.F{1}*M.S; end
-if updateMU, M=multiply(M,c,X,idx,Y,alpha); end
-c=residuals(M,c,X,idx,Y,alpha,trial);
 end
 
 function c=residuals(M,c,X,idx,Y,alpha,trial)

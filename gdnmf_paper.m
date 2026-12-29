@@ -83,6 +83,19 @@ end
 if isfield(o,'tangent_chains')
     validateattributes(o.tangent_chains,{'logical'},{'scalar'});
 end
+if isfield(o,'reuse_pilot')
+    validateattributes(o.reuse_pilot,{'logical'},{'scalar'});
+end
+if isfield(o,'scale_chains')
+    validateattributes(o.scale_chains,{'logical'},{'scalar'});
+    assert(~o.scale_chains || joint,'Chain scaling requires joint steps.');
+end
+if isfield(o,'filter_view') || isfield(o,'filter_gain')
+    assert(isfield(o,'filter_view') && isfield(o,'filter_gain') && ...
+        any(strcmp(o.filter_view,{'code','residual'})) && isfield(o,'transport') && ...
+        strcmp(o.branch,'both'),'Filtering requires both branches and transport.');
+    validateattributes(o.filter_gain,{'numeric'},{'scalar','real','finite','nonnegative'});
+end
 if isfield(o,'recover_step')
     validateattributes(o.recover_step,{'logical'},{'scalar'});
 end
@@ -133,6 +146,7 @@ if isempty(idx) || o.alpha==0
 else
     Y=cast(full(sparse(labels,1:numel(idx),1,K,numel(idx))),o.precision);
 end
+if isempty(idx) && isfield(o,'scale_chains'), o.scale_chains=false; end
 if isempty(idx) && isfield(o,'tangent_chains'), o.tangent_chains=false; end
 recover=~isempty(idx) && isfield(o,'recover_step') && o.recover_step;
 assert(~recover || joint,'Step recovery requires joint steps.');
@@ -157,6 +171,11 @@ if isfield(o,'transfer_scale') && ~isempty(idx)
     side=.1; cap=o.step;
 end
 if o.row_tangent, M.row_tangent=true; end
+if isfield(o,'filter_view') && ~isempty(idx)
+    M.filter_view=o.filter_view; M.filter_gain=o.filter_gain;
+    M.filter_limit=4096;
+    if isfield(o,'filter_limit'), M.filter_limit=o.filter_limit; end
+end
 if isfield(o,'residual_view') && ~isempty(idx)
     M.residual_view=o.residual_view; M.residual_logit=o.residual_logit;
 end
@@ -256,6 +275,19 @@ if o.balance_gradient
 end
 predict=isfield(o,'predict_chains') && o.predict_chains && ~isempty(idx) && ~isempty(M.F);
 predicted=false;
+fixedKernel=[];
+if isfield(o,'stationary')
+    validateattributes(o.stationary,{'logical'},{'scalar'});
+    if o.stationary && ~isempty(idx)
+        assert(isfield(M,'filter_view') && strcmp(M.filter_view,'residual') && ...
+            n<=min(M.filter_limit,4096),'Stationary filtering needs all residual references.');
+        M.stationary=true;
+    end
+end
+leftCache=[];
+% The predictor displaces F,L,S before H. The first line search trial
+% can reuse that left product exactly when the radius matches.
+reusePilot=predict && strcmp(o.branch,'both') && isfield(o,'reuse_pilot') && o.reuse_pilot;
 step=o.step; count=0; reason='budget';
 % In split mode first update the transformations with an independent
 % line search. Recompute the shared H,S gradient at the accepted state.
@@ -318,18 +350,22 @@ for t=1:o.max_iter
             P=chain_trial(M,D,o.step,o);
             P.S=max(0,M.S-o.step*D.S);
             [pilot,dp,cp]=gdnmf_objective(P,X,idx,Y,o.alpha,[],false,false,true,'code');
+            if reusePilot && step==o.step
+                leftCache=struct('predicted_left',true,'F',{cp.F},'ZL',{cp.ZL},'A',cp.A);
+            end
             if isfinite(pilot)
-                [z,stats]=gdnmf_code_direction(P,cp,dp.H,idx,policy,pool);
+                [z,stats,kernel]=gdnmf_code_direction(P,cp,dp.H,idx,policy,pool);
                 slope=dot(z(:),D.H(:));
                 if isfinite(slope) && slope>0
                     D.H=z; diagnostics(t,:)=stats; used=true;
+                    fixedKernel=kernel;
                 end
             end
             P=[]; dp=[]; cp=[]; z=[];
             predicted=used;
         end
         if ~used
-            [D.H,diagnostics(t,:)]=gdnmf_code_direction(M,c,D.H,idx,policy,pool);
+            [D.H,diagnostics(t,:),fixedKernel]=gdnmf_code_direction(M,c,D.H,idx,policy,pool,fixedKernel);
         end
     end
     D.H=direction(M.H,D.H);
@@ -344,7 +380,8 @@ for t=1:o.max_iter
         T=M; T.H=max(0,M.H-step*D.H);
         if ~strcmp(o.branch,'shallow'), T.S=max(0,M.S-step*D.S); end
         if ~o.split_steps, T=chain_trial(T,D,step,o); end
-        [g,~,next,T]=gdnmf_objective(T,X,idx,Y,o.alpha,[],true,~o.safeguard,false,trialPart);
+        [g,~,next,T]=gdnmf_objective(T,X,idx,Y,o.alpha,leftCache,true,~o.safeguard,false,trialPart);
+        leftCache=[]; % invalid for any retry or later sweep
         if isfield(next,'margin') && abs(g-chain)<=next.margin
             % Resolve close comparisons by forming the actual residual.
             [g,~,next]=gdnmf_objective(T,X,idx,Y,o.alpha,next,true,false,false,'resolve');
@@ -414,6 +451,20 @@ end
 end
 
 function D=chain_direction(M,D,o)
+% Diagonal of the input Gram of each inner linear map. A ridge equal
+% to the mean diagonal controls inactive channels. Normalize the relative
+% radius after applying the positive scaling. Never change frozen blocks.
+if isfield(o,'scale_chains') && o.scale_chains
+    if ~o.freeze_left && ~isempty(M.L)
+        j=numel(M.L);
+        D.F=balance(D.F,sum(M.L{j}.^2,2)');
+        D.L{j}=balance(D.L{j},sum(M.F.^2,1)');
+    end
+    if ~o.freeze_right && ~isempty(M.R)
+        j=numel(M.R);
+        D.R{j}=balance(D.R{j},sum(M.H.^2,2)');
+    end
+end
 tangent=isfield(o,'tangent_chains') && o.tangent_chains;
 if ~o.freeze_left && ~isempty(M.F)
     D.F=transform_direction(M.F,D.F,tangent,1);
@@ -421,6 +472,13 @@ if ~o.freeze_left && ~isempty(M.F)
 end
 if ~o.freeze_right
     for j=1:numel(M.R), D.R{j}=transform_direction(M.R{j},D.R{j},tangent,2); end
+end
+end
+
+function g=balance(g,power)
+s=mean(power);
+if s>0 && isfinite(s) && all(isfinite(power(:)))
+    g=bsxfun(@rdivide,g,1+power/s);
 end
 end
 

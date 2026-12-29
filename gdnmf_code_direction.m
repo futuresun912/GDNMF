@@ -1,8 +1,9 @@
-function [proposal,stats]=gdnmf_code_direction(M,c,g,idx,policy,pool)
+function [proposal,stats,kernel]=gdnmf_code_direction(M,c,g,idx,policy,pool,kernel)
 %GDNMF_CODE_DIRECTION Balanced trial for the final code in Eq. (10).
 % Inputs are the current model, its forward cache, the full derivative
 % with respect to H, and observed columns only. No target is added.
 % stats = [reconstruction norm, supervision norm, fallback flag].
+if nargin<7, kernel=[]; end
 if nargin<6, pool=[]; end
 H=M.H; rec=g;
 if ~isempty(idx)
@@ -102,6 +103,15 @@ if supNorm>0
         v=bsxfun(@minus,v,mean(v,1));
         delta=(v*C(:,idx)')*C;
         delta(:,idx)=delta(:,idx)+v;
+    end
+    if isfield(M,'filter_view')
+        local=strcmp(M.filter_view,'residual');
+        if local, source=c.E; else, source=H; end
+        if isfield(M,'stationary') && M.stationary
+            [delta,kernel]=gdnmf_filter_direction(delta,source,local,M.filter_gain,M.filter_limit,kernel);
+        else
+            delta=gdnmf_filter_direction(delta,source,local,M.filter_gain,M.filter_limit);
+        end
     end
     a=norm(proposal,'fro'); b=norm(delta,'fro');
     if b>0, proposal=proposal+(mix*a/b)*delta; end
