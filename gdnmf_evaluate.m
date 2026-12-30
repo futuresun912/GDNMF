@@ -1,4 +1,4 @@
-function [scores, details, pred] = gdnmf_evaluate(H, y, K, repeats, seed, idx, cacheMB, fast)
+function [scores, details, pred] = gdnmf_evaluate(H, y, K, repeats, seed, idx, cacheMB, fast, centers)
 %GDNMF_EVALUATE Cluster columns of the last-layer representation.
 % scores = [Hungarian ACC, arithmetic NMI, micro purity], averaged over
 % independent k-means++ starts. details.all and details.unlabeled each
@@ -10,6 +10,10 @@ function [scores, details, pred] = gdnmf_evaluate(H, y, K, repeats, seed, idx, c
 % Only k-means++ seeding uses the cache. Roundoff can change near ties.
 % If it would exceed the budget, use the original streaming products.
 % fast=false retains the V5 full Lloyd and Hungarian steps for parity tests.
+% Optional centers is K by repeats. Each column specifies distinct
+% observation indices. Reuse details.centers to compare representations
+% with identical column order. Omit it for ordinary independent seeding.
+if nargin < 9, centers=[]; end
 if nargin < 8 || isempty(fast), fast = true; end
 validateattributes(fast, {'logical','numeric'}, {'scalar','real'});
 assert(fast==0 || fast==1, 'Expected a Boolean fast flag.');
@@ -26,6 +30,11 @@ validateattributes(seed, {'numeric'}, {'scalar','integer','>=',0,'<=',2^32-1});
 validateattributes(y, {'numeric'}, {'vector','numel',n,'integer','>=',1,'<=',K});
 y = double(y(:));
 K = double(K);
+if ~isempty(centers)
+    validateattributes(centers,{'numeric'},{'size',[K repeats],'integer','>=',1,'<=',n});
+    assert(all(all(diff(sort(double(centers),1),1,1)>0)),'Repeated center within a start.');
+    centers=double(centers);
+end
 unlabeled = true(n,1);
 if ~isempty(idx)
     if islogical(idx)
@@ -45,15 +54,22 @@ X = double(H);
 X = bsxfun(@minus, X, mean(X,2));
 norm2 = sum(X.*X,1);
 gram = [];
-if K > 1 && K < n && ~issparse(X) && 8*n*n <= double(cacheMB)*2^20
+if isempty(centers) && K > 1 && K < n && ~issparse(X) && 8*n*n <= double(cacheMB)*2^20
     gram = X'*X;
 end
 pred = zeros(n,repeats);
 details.all = zeros(repeats,3);
 details.unlabeled = nan(repeats,3);
 details.iterations = zeros(repeats,1);
+details.centers = zeros(K,repeats);
 for r = 1:repeats
-    [z, details.iterations(r)] = cluster_once(X, norm2, K, gram, fast);
+    if isempty(centers)
+        first=choose_centers(X,norm2,K,gram,fast);
+    else
+        first=centers(:,r)';
+    end
+    details.centers(:,r)=first(:);
+    [z, details.iterations(r)] = cluster_once(X,norm2,K,first,fast);
     pred(:,r) = z;
     details.all(r,:) = metrics(y, z, K, fast);
     if all(unlabeled)
@@ -65,11 +81,12 @@ end
 scores = mean(details.all,1);
 end
 
-function [z, iter] = cluster_once(X, norm2, K, gram, fast)
+function seeds = choose_centers(X,norm2,K,gram,fast)
 n = size(X,2);
 if K == n
-    z = randperm(n)';
-    iter = 1;
+    % Preserve the legacy random assignments by inverting the permutation.
+    seeds=zeros(1,n);
+    seeds(randperm(n))=1:n;
     return
 end
 % k-means++ maintains only the nearest squared distance for each point.
@@ -111,6 +128,14 @@ for k = 2:K
         left = find(~chosen);
         seeds(k) = left(1 + floor(u(1,k)*numel(left)));
     end
+end
+end
+
+function [z,iter]=cluster_once(X,norm2,K,seeds,fast)
+n=size(X,2);
+if K==n
+    z=zeros(n,1); z(seeds)=1:n; iter=1;
+    return
 end
 C = X(:,seeds);
 z = zeros(n,1);

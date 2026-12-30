@@ -1,8 +1,9 @@
-function [proposal,stats,kernel]=gdnmf_code_direction(M,c,g,idx,policy,pool,kernel)
+function [proposal,stats,kernel,raw]=gdnmf_code_direction(M,c,g,idx,policy,pool,kernel,raw)
 %GDNMF_CODE_DIRECTION Balanced trial for the final code in Eq. (10).
 % Inputs are the current model, its forward cache, the full derivative
 % with respect to H, and observed columns only. No target is added.
 % stats = [reconstruction norm, supervision norm, fallback flag].
+if nargin<8, raw=[]; end
 if nargin<7, kernel=[]; end
 if nargin<6, pool=[]; end
 H=M.H; rec=g;
@@ -39,6 +40,14 @@ end
 if supNorm>0
     % Supervision enters through the observed derivative only.
     % local_only is a matched control with no cross-sample transfer.
+    % Translation of all samples cannot improve the k-means distances.
+    % Remove the shared component only from the transported derivative,
+    % after separating out the exact supervision term above. Neither the
+    % slope test nor the target loss is changed.
+    if isfield(M,'center_observed') && M.center_observed
+        v=bsxfun(@minus,v,mean(v,1));
+        v=bsxfun(@minus,v,mean(v,2));
+    end
     mix=5;
     if isfield(M,'transfer_scale'), mix=10; end
     if nargin>=5 && ~isempty(policy)
@@ -108,7 +117,11 @@ if supNorm>0
         local=strcmp(M.filter_view,'residual');
         if local, source=c.E; else, source=H; end
         if isfield(M,'stationary') && M.stationary
-            [delta,kernel]=gdnmf_filter_direction(delta,source,local,M.filter_gain,M.filter_limit,kernel);
+            if nargout>3
+                [delta,kernel,raw]=gdnmf_filter_direction(delta,source,local,M.filter_gain,M.filter_limit,kernel,raw);
+            else
+                [delta,kernel]=gdnmf_filter_direction(delta,source,local,M.filter_gain,M.filter_limit,kernel);
+            end
         else
             delta=gdnmf_filter_direction(delta,source,local,M.filter_gain,M.filter_limit);
         end

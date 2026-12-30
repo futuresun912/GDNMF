@@ -26,8 +26,11 @@ assert(isfield(o,'recover_step') && o.calibrate && o.safeguard && o.accurate && 
 if isempty(a), a=gdnmf_pretrain(X,o); end
 H=cell(size(idx)); m=cell(size(idx)); memo=[];
 for i=1:numel(idx)
-    if i==1 && numel(idx)>1
-        [H{i},model,memo]=solve(X,idx{i},labels{i},K,o,a,[]);
+    % Keep the cache local even when the first request has no labels.
+    needKernel=isfield(o,'predict_code') && o.predict_code && ...
+        isfield(o,'stationary') && o.stationary && ~isfield(memo,'initialKernel');
+    if i<numel(idx) && (i==1 || (needKernel && ~isempty(idx{i})))
+        [H{i},model,memo]=solve(X,idx{i},labels{i},K,o,a,memo);
         if nargout>1, m{i}=model; end
         clear model
     elseif nargout>1
@@ -76,6 +79,11 @@ if isfield(o,'predict_radius')
     validateattributes(o.predict_radius,{'numeric'},{'real','scalar','finite','>=',0,'<=',1});
     assert(isfield(o,'transport'),'Prediction requires cosine transport.');
 end
+usePreview=isfield(o,'predict_code');
+if usePreview, validateattributes(o.predict_code,{'logical'},{'scalar'}); end
+usePreview=usePreview && o.predict_code;
+assert(~usePreview || (joint && isfield(o,'transport') && strcmp(o.branch,'both')), ...
+    'Code prediction needs joint updates, transport and both branches.');
 if isfield(o,'predict_chains')
     validateattributes(o.predict_chains,{'logical'},{'scalar'});
     assert(~o.predict_chains || joint,'Prediction requires safeguarded joint steps.');
@@ -179,6 +187,10 @@ end
 if isfield(o,'residual_view') && ~isempty(idx)
     M.residual_view=o.residual_view; M.residual_logit=o.residual_logit;
 end
+if isfield(o,'center_observed')
+    validateattributes(o.center_observed,{'logical'},{'scalar'});
+    if o.center_observed && numel(unique(labels))>1, M.center_observed=true; end
+end
 if o.stream_transfer, M.stream_transfer=true; end
 if isfield(o,'predict_radius'), M.predict_radius=o.predict_radius; end
 radii=[side side side];
@@ -247,7 +259,7 @@ end
 [f,~,c]=gdnmf_objective(M,X,idx,Y,o.alpha,start,true);
 start=[];
 assert(isfinite(f),'Nonfinite initial loss.');
-if nargout>2
+if nargout>2 && isempty(memo)
     % Whitelist only label-independent state. At the initial point,
     % J, B0 and W0 are the same for every mask. Add the supervision
     % term *after* retrieval, at the current set of observed columns.
@@ -276,6 +288,8 @@ end
 predict=isfield(o,'predict_chains') && o.predict_chains && ~isempty(idx) && ~isempty(M.F);
 predicted=false;
 fixedKernel=[];
+lookahead=usePreview && ~isempty(idx);
+if lookahead, previewUsed=false(1,3); end
 if isfield(o,'stationary')
     validateattributes(o.stationary,{'logical'},{'scalar'});
     if o.stationary && ~isempty(idx)
@@ -319,6 +333,24 @@ for t=1:o.max_iter
     part='all';
     if o.split_steps, part='shared'; end
     [~,D,c]=gdnmf_objective(M,X,idx,Y,o.alpha,c,false,false,true,part);
+    preview=lookahead && t==1;
+    if preview
+        % Move H virtually before differentiating the chains. The first
+        % sweep has no feedback multiplier. Keep the probe independent
+        % of the accepted radius, including in common-step replays.
+        % The current residual is still entirely label-independent.
+        % Only this kernel may be reused across observed masks. Never
+        % cache the later chain pilot or any transported derivative.
+        if isfield(memo,'initialKernel')
+            [z0,diag0,fixedKernel]=gdnmf_code_direction(M,c,D.H,idx,o.transport,pool,[],memo.initialKernel);
+        elseif nargout>2 && isfield(M,'stationary')
+            [z0,diag0,fixedKernel,raw]=gdnmf_code_direction(M,c,D.H,idx,o.transport,pool);
+            if ~isempty(raw), memo.initialKernel=raw; end
+        else
+            [z0,diag0,fixedKernel]=gdnmf_code_direction(M,c,D.H,idx,o.transport,pool);
+        end
+        [D,previewUsed]=preview_chains(M,c,D,z0,X,idx,Y,o);
+    end
     if ~strcmp(o.branch,'shallow'), D.S=direction(M.S,D.S); end
     if ~o.split_steps, D=chain_direction(M,D,o); end
     if o.balance_gradient && ~isempty(M.F) && ~isempty(idx)
@@ -354,7 +386,7 @@ for t=1:o.max_iter
                 leftCache=struct('predicted_left',true,'F',{cp.F},'ZL',{cp.ZL},'A',cp.A);
             end
             if isfinite(pilot)
-                [z,stats,kernel]=gdnmf_code_direction(P,cp,dp.H,idx,policy,pool);
+                [z,stats,kernel]=gdnmf_code_direction(P,cp,dp.H,idx,policy,pool,fixedKernel);
                 slope=dot(z(:),D.H(:));
                 if isfinite(slope) && slope>0
                     D.H=z; diagnostics(t,:)=stats; used=true;
@@ -364,7 +396,9 @@ for t=1:o.max_iter
             P=[]; dp=[]; cp=[]; z=[];
             predicted=used;
         end
-        if ~used
+        if ~used && preview
+            D.H=z0; diagnostics(t,:)=diag0;
+        elseif ~used
             [D.H,diagnostics(t,:),fixedKernel]=gdnmf_code_direction(M,c,D.H,idx,policy,pool,fixedKernel);
         end
     end
@@ -436,6 +470,7 @@ if nargout>1
         'stop',reason,'idx',idx,'G1',c.G{1},'init',initialH,'opts',o, ...
         'pretraining',a.opts,'warm',a.warm);
     if isfield(o,'predict_chains'), m.predicted=predicted && count>0; end
+    if lookahead, m.preview_blocks=previewUsed; end
     if o.balance_gradient && transport
         m.mixing=mixing(1:count);
         m.references=numel(idx);
@@ -448,6 +483,40 @@ if nargout>1
     end
     if o.safeguard, m.encoder_loss=encoder(1:count); end
 end
+end
+
+function [D,used]=preview_chains(M,c,D,z,X,idx,Y,o)
+% One supervised H probe gives F,L a label-dependent residual before
+% the first accepted update. Nothing from this probe is scored or
+% committed. Backtracking always starts at M on the original objective.
+used=false(1,3);
+P=M; P.H=max(0,M.H-o.step*direction(M.H,z));
+left=struct('predicted_left',true,'F',{c.F},'ZL',{c.ZL},'A',c.A);
+[value,~,u]=gdnmf_objective(P,X,idx,Y,o.alpha,left,true);
+if ~isfinite(value), return; end
+% Reuse the left chain and compute the cross product only once.
+u.J=u.E*u.G{1}';
+probeS=u.F{1}'*u.J;
+if aligned(probeS,D.S), D.S=probeS; used(1)=true; end
+if o.freeze_left && (o.freeze_right || isempty(M.R)), return; end
+[~,Q]=gdnmf_objective(P,X,idx,Y,o.alpha,u,false,false,true,'chains');
+if ~o.freeze_left && aligned(Q.F,D.F) && compatible(Q.L,D.L)
+    D.F=Q.F; D.L=Q.L; used(2)=true;
+end
+if ~o.freeze_right && ~isempty(M.R) && compatible(Q.R,D.R)
+    D.R=Q.R; used(3)=true;
+end
+end
+
+function ok=compatible(a,b)
+ok=true;
+for j=1:numel(a)
+    if ~aligned(a{j},b{j}), ok=false; return; end
+end
+end
+
+function ok=aligned(a,b)
+s=dot(a(:),b(:)); ok=isfinite(s) && s>0;
 end
 
 function D=chain_direction(M,D,o)
