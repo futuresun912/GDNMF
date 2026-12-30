@@ -5,9 +5,9 @@ state=rng; guard=onCleanup(@()rng(state)); %#ok<NASGU>
 rng(31,'twister');
 K=5; n=300; y=randi(K,1,n);
 B=rand(100,K).^4;
-X=B(:,y)+.24*rand(100,n);
+X=B(:,y)+.88*rand(100,n);
 idx=randperm(n,ceil(n/10));
-o=gdnmf_v18_config(X,K);
+o=gdnmf_options(X,K);
 o.seed=7;
 a=gdnmf_pretrain(X,o);
 fprintf('Mode             ACC     NMI  Purity     Initial loss -> Final loss\n');
