@@ -84,6 +84,19 @@ if usePreview, validateattributes(o.predict_code,{'logical'},{'scalar'}); end
 usePreview=usePreview && o.predict_code;
 assert(~usePreview || (joint && isfield(o,'transport') && strcmp(o.branch,'both')), ...
     'Code prediction needs joint updates, transport and both branches.');
+observed=isfield(o,'observed_preview');
+if observed, validateattributes(o.observed_preview,{'logical'},{'scalar'}); end
+observed=observed && o.observed_preview;
+respond=isfield(o,'response_gain');
+if respond
+    validateattributes(o.response_gain,{'numeric'},{'real','finite','scalar','nonnegative'});
+    respond=o.response_gain>0;
+end
+if observed || respond
+    assert(joint && strcmp(o.branch,'both') && isfield(o,'transport') && ~usePreview && ...
+        ~(respond && isfield(o,'groups_per_class')) && ...
+        ~(isfield(o,'predict_chains') && o.predict_chains),'Incompatible preview options.');
+end
 if isfield(o,'predict_chains')
     validateattributes(o.predict_chains,{'logical'},{'scalar'});
     assert(~o.predict_chains || joint,'Prediction requires safeguarded joint steps.');
@@ -289,7 +302,10 @@ predict=isfield(o,'predict_chains') && o.predict_chains && ~isempty(idx) && ~ise
 predicted=false;
 fixedKernel=[];
 lookahead=usePreview && ~isempty(idx);
-if lookahead, previewUsed=false(1,3); end
+observed=observed && ~isempty(idx);
+respond=respond && ~isempty(idx);
+if lookahead || observed, previewUsed=false(1,3); end
+if respond, M.response_gain=o.response_gain; end
 if isfield(o,'stationary')
     validateattributes(o.stationary,{'logical'},{'scalar'});
     if o.stationary && ~isempty(idx)
@@ -333,6 +349,9 @@ for t=1:o.max_iter
     part='all';
     if o.split_steps, part='shared'; end
     [~,D,c]=gdnmf_objective(M,X,idx,Y,o.alpha,c,false,false,true,part);
+    if observed && t==1
+        [D,previewUsed]=gdnmf_observed_preview(M,c,D,X,idx,Y,o);
+    end
     preview=lookahead && t==1;
     if preview
         % Move H virtually before differentiating the chains. The first
@@ -366,6 +385,10 @@ for t=1:o.max_iter
         end
     end
     if o.balance_gradient
+        if respond && t==1
+            views=gdnmf_response(M,c,D,o,idx);
+        end
+        if respond, c.response=views; end
         policy=[];
         if transport
             % Feedback uses the accepted encoder trial only. No readout
@@ -470,7 +493,7 @@ if nargout>1
         'stop',reason,'idx',idx,'G1',c.G{1},'init',initialH,'opts',o, ...
         'pretraining',a.opts,'warm',a.warm);
     if isfield(o,'predict_chains'), m.predicted=predicted && count>0; end
-    if lookahead, m.preview_blocks=previewUsed; end
+    if lookahead || observed, m.preview_blocks=previewUsed; end
     if o.balance_gradient && transport
         m.mixing=mixing(1:count);
         m.references=numel(idx);

@@ -30,7 +30,7 @@ def _summary(block, dataset, control, groups):
     return out
 
 
-def attribution(fits, seeds, *, paths=None):
+def attribution(fits, seeds, *, paths=None, blocks=None):
     """Positive differences favor the full model. Blank correlations are undefined.
 
     Fits contain means over clustering starts. Supply the paths returned by
@@ -38,7 +38,8 @@ def attribution(fits, seeds, *, paths=None):
     Each 'all' row weights the same set of seeds equally in each dataset.
     """
     seeds = tuple(seeds)
-    blocks = [b for b in ("sync16", "sync17") if any(k[1] == b for k in fits)]
+    if blocks is None:
+        blocks = [b for b in ("sync16", "sync17") if any(k[1] == b for k in fits)]
     datasets = sorted({d for d, b, i, m in fits if b in blocks})
     if not blocks or not seeds or len(set(seeds)) != len(seeds):
         raise ValueError("Expected synchronized fits and distinct seeds")

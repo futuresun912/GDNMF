@@ -99,7 +99,9 @@ if supNorm>0
             weight=M.residual_logit/policy(1);
         end
         stream=isfield(M,'stream_transfer') && M.stream_transfer;
-        delta=gdnmf_transfer(Z,idx,v,policy(1),256,deep,weight,pool,stream);
+        extra=[];
+        if isfield(c,'response'), extra=c.response; end
+        delta=gdnmf_transfer(Z,idx,v,policy(1),256,deep,weight,pool,stream,extra);
     elseif isfield(M,'local_only') && M.local_only
         delta=zeros(size(H),class(H));
         delta(:,idx)=bsxfun(@minus,v,mean(v,1));

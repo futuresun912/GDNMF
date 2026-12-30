@@ -1,10 +1,13 @@
-function delta=gdnmf_transfer(H,idx,v,beta,block,deep,weight,pool,stream)
+function delta=gdnmf_transfer(H,idx,v,beta,block,deep,weight,pool,stream,extra)
 %GDNMF_TRANSFER Mix observed gradient columns in the current latent space.
 % A Gaussian kernel on unit columns becomes a stabilized softmax of
 % cosine similarities. No pairwise graph or spectral embedding is stored.
 % Recompute at the current iterate. Apply the usual full-loss safeguard.
 % Optionally mix cosine similarities from the two separately scaled
 % views. Only the q observed columns are ever used as reference points.
+% extra is the first transform response, fixed across sweeps. Reuse
+% q-by-n logits when affordable, otherwise compute one block at a time.
+if nargin<10, extra=[]; end
 if nargin<9, stream=false; end
 if nargin<8, pool=[]; end
 if nargin<5, block=256; end
@@ -40,6 +43,11 @@ end
 % Shifting [0,150] by 75 also avoids subnormal single exponentials.
 % The softmax denominator commutes with left multiplication by v.
 % Keep the stabilized path for grouped, extreme or unbounded cases.
+if ~isempty(extra)
+    % The additional logits can have either sign. Use stable softmax.
+    stream=false;
+    assert(isempty(pool),'Response views require unpooled labels.');
+end
 shift=0;
 if stream
     stream=isempty(pool) && beta<=150;
@@ -62,7 +70,20 @@ for k=1:block:size(H,2)
         weights=exp(beta*(A-shift));
         delta(:,j)=bsxfun(@rdivide,v*weights,sum(weights,1));
     else
-        weights=exp(beta*bsxfun(@minus,A,max(A,[],1)));
+        if isempty(extra)
+            weights=exp(beta*bsxfun(@minus,A,max(A,[],1)));
+        else
+            A=beta*A;
+            if iscell(extra)
+                for i=1:numel(extra)
+                    z=extra{i};
+                    A=A+z(:,idx)'*z(:,j);
+                end
+            else
+                A=A+extra(:,j);
+            end
+            weights=exp(bsxfun(@minus,A,max(A,[],1)));
+        end
         if ~isempty(pool), weights=bsxfun(@times,weights,counts); end
         weights=bsxfun(@rdivide,weights,sum(weights,1));
         delta(:,j)=v*weights;

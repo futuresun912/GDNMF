@@ -77,7 +77,8 @@ if ~strcmp(M.branch,'shallow')
     if isfield(cache,'B0'), b=cache.B0; else, b=cache.A'*E; end
     % Retain the reconstruction derivative w.r.t. G1 before adding
     % supervision. This product is already required by backpropagation.
-    if encoderOnly && isfield(M,'residual_view') && strcmp(M.residual_view,'basis')
+    if encoderOnly && ((isfield(M,'residual_view') && strcmp(M.residual_view,'basis')) || ...
+            (isfield(M,'response_gain') && ~isfield(M,'fixedR')))
         cache.basis_error=b;
     end
     if ~isempty(idx)

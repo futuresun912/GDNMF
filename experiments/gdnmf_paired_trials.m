@@ -1,5 +1,5 @@
 function gdnmf_paired_trials(id,X,y,K,o,out,seeds,block,names)
-%GDNMF_PAIRED_TRIALS Shared V10–V17 evaluator, with one cache per seed.
+%GDNMF_PAIRED_TRIALS Shared V10–V18 evaluator, with one cache per seed.
 % Call through the version-specific suite to set the study protocol and RNG guard.
 % A cell array of blocks on the same options shares only the verified
 % pretraining cache by default. With o.reuse_full=true, the first
@@ -8,7 +8,7 @@ function gdnmf_paired_trials(id,X,y,K,o,out,seeds,block,names)
 % codes within this seed. CSV rows charge shared work in full.
 if ~iscell(block), block={block}; names={names}; end
 assert(numel(names)==numel(block) && numel(unique(block))==numel(block));
-sync=ismember(block,{'sync','sync11','sync12','sync13','sync_parallel','sync_joint','sync_tangent','sync16','sync17'});
+sync=ismember(block,{'sync','sync11','sync12','sync13','sync_parallel','sync_joint','sync_tangent','sync16','sync17','sync18'});
 reuse=false;
 if isfield(o,'reuse_full')
     validateattributes(o.reuse_full,{'logical'},{'scalar'});
@@ -74,6 +74,13 @@ function shared=run_block(id,X,y,K,o,out,seed,block,names,a,pre,preCPU,total,J,T
         'setup_s,pre_s,pre_cpu,fit_s,fit_cpu,eval_s,initial,loss,reconstruction,supervision,' ...
         'head_acc,drift,step_sum,chain_step_sum,chain_gain,reset_left,reset_right,reset_both,' ...
         'repeat,acc,nmi,purity,free_acc,free_nmi,free_purity,head_macro,majority,coverage\n']);
+    paired=sync && isfield(o,'center_folder') && ~isempty(o.center_folder);
+    if paired
+        filename=fullfile(o.center_folder,sprintf('%s_%s_%03d.csv',id,block,seed));
+        cf=fopen(filename,'w'); assert(cf>=0);
+        cleanupCenters=onCleanup(@()fclose(cf)); %#ok<NASGU>
+        fprintf(cf,'dataset,seed,model,repeat,centers,loss,acc,nmi,purity,free_acc,free_nmi,free_purity\n');
+    end
     for it=names
         name=it{1}; b=o; cache=a; I=J; L=y(J); fit=0; cpu=0; steps=0; stop='frozen';
         diag=nan(1,12); extra=nan(1,3);
@@ -159,6 +166,21 @@ function shared=run_block(id,X,y,K,o,out,seed,block,names,a,pre,preCPU,total,J,T
             diag=[h(1,1) h(end,:) acc drift sum(m.steps) scale gain reset];
         end
         assert(all(isfinite(H(:))) && all(H(:)>=0));
+        if paired
+            % Select the same center IDs from the label-free initial H.
+            % Score the accepted fits directly, without replaying training.
+            if strcmp(name,'semi')
+                startH=m.init;
+                [~,ref]=gdnmf_evaluate(startH,ones(size(y)),K,10,171000+seed,[],96);
+            end
+            assert(isequal(startH,m.init));
+            [~,fixed]=gdnmf_evaluate(H,y,K,10,171000+seed,J,0,true,ref.centers);
+            for t=1:10
+                ids=strtrim(sprintf('%d ',ref.centers(:,t)));
+                fprintf(cf,['%s,%d,%s,%d,%s,%.17g' repmat(',%.12g',1,6) '\n'], ...
+                    id,seed,name,t,ids,h(end,1),fixed.all(t,:),fixed.unlabeled(t,:));
+            end
+        end
         canShare=~isempty(shared) && strcmp(name,'semi');
         if canShare && ~isempty(shared.evaluation) && isequal(H,shared.evaluation.H)
             e=shared.evaluation; v=e.v; r=e.r; ev=e.time;
