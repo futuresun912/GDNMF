@@ -1,6 +1,7 @@
 function [ACC,NMI,Purity,model,details]=GDNMF(X,Y,paras)
 %GDNMF Compatibility evaluation entry point for fully labeled benchmarks.
 % For actual partial labels call gdnmf_fit(X,idx,labels,K,opts) instead.
+setup_gdnmf();
 if nargin<3, paras=struct(); end
 n=size(X,2);
 if ~isvector(Y)
