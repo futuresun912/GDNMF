@@ -50,7 +50,10 @@ if supNorm>0
     end
     mix=5;
     if isfield(M,'transfer_scale'), mix=10; end
-    if nargin>=5 && ~isempty(policy)
+    if isfield(M,'balance_transport') && M.balance_transport
+        mix=policy(3);
+        delta=gdnmf_balanced_transfer(H,c.E,idx,v,[policy(1),M.residual_logit]);
+    elseif nargin>=5 && ~isempty(policy)
         mix=policy(3);
         Z=H; deep=[]; weight=policy(2);
         if isfield(M,'predict_radius') && M.predict_radius>0
@@ -122,7 +125,7 @@ if supNorm>0
             if nargout>3
                 [delta,kernel,raw]=gdnmf_filter_direction(delta,source,local,M.filter_gain,M.filter_limit,kernel,raw);
             else
-                [delta,kernel]=gdnmf_filter_direction(delta,source,local,M.filter_gain,M.filter_limit,kernel);
+                [delta,kernel]=gdnmf_filter_direction(delta,source,local,M.filter_gain,M.filter_limit,kernel,raw);
             end
         else
             delta=gdnmf_filter_direction(delta,source,local,M.filter_gain,M.filter_limit);

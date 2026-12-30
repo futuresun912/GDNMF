@@ -1,9 +1,10 @@
 function [H,m]=gdnmf_paper(X,idx,labels,K,o,a)
 %GDNMF_PAPER Two-stage GDNMF and GD^2NMF (IJCAI 2023, Eqs. 7 and 10).
 %   X is p by n. Supply only the q labels at idx. Without labels use [],[].
-%   o=gdnmf_paper_config(). An optional, label-free gdnmf_pretrain cache
+%   Use o=gdnmf_options(X,K) for V19. Omit o for the original profile.
+%   An optional, label-free gdnmf_pretrain cache
 %   must be computed on exactly X, in the same order and precision.
-%   gdnmf_v6_config enables deterministic readouts and two descent checks.
+%   Supplying a fixes the initialization, including its pretraining seed.
 %   Shorter prefixes of the two chains support paired ablations.
 %   For V15 with a fixed seed use equally shaped cell arrays of masks
 %   and labels to fit multiple models from one label-free start. H,m
@@ -27,8 +28,9 @@ if isempty(a), a=gdnmf_pretrain(X,o); end
 H=cell(size(idx)); m=cell(size(idx)); memo=[];
 for i=1:numel(idx)
     % Keep the cache local even when the first request has no labels.
-    needKernel=isfield(o,'predict_code') && o.predict_code && ...
-        isfield(o,'stationary') && o.stationary && ~isfield(memo,'initialKernel');
+    needKernel=isfield(o,'stationary') && o.stationary && ~isfield(memo,'initialKernel') && ...
+        ((isfield(o,'predict_code') && o.predict_code) || ...
+         ~isfield(o,'predict_chains') || ~o.predict_chains);
     if i<numel(idx) && (i==1 || (needKernel && ~isempty(idx{i})))
         [H{i},model,memo]=solve(X,idx{i},labels{i},K,o,a,memo);
         if nargout>1, m{i}=model; end
@@ -205,6 +207,16 @@ if isfield(o,'center_observed')
     if o.center_observed && numel(unique(labels))>1, M.center_observed=true; end
 end
 if o.stream_transfer, M.stream_transfer=true; end
+if isfield(o,'balance_transport')
+    validateattributes(o.balance_transport,{'logical'},{'scalar'});
+    if o.balance_transport
+        assert(isfield(o,'transport') && o.transport(2)==0 && isfield(o,'residual_view') && ...
+            strcmp(o.residual_view,'error') && ~respond && ~isfield(o,'groups_per_class') && ...
+            (~isfield(o,'predict_radius') || o.predict_radius==0), ...
+            'Balanced transfer requires centered code and residual views without pooling or response logits.');
+        M.balance_transport=true;
+    end
+end
 if isfield(o,'predict_radius'), M.predict_radius=o.predict_radius; end
 radii=[side side side];
 if joint && ~isempty(idx)
@@ -357,17 +369,7 @@ for t=1:o.max_iter
         % Move H virtually before differentiating the chains. The first
         % sweep has no feedback multiplier. Keep the probe independent
         % of the accepted radius, including in common-step replays.
-        % The current residual is still entirely label-independent.
-        % Only this kernel may be reused across observed masks. Never
-        % cache the later chain pilot or any transported derivative.
-        if isfield(memo,'initialKernel')
-            [z0,diag0,fixedKernel]=gdnmf_code_direction(M,c,D.H,idx,o.transport,pool,[],memo.initialKernel);
-        elseif nargout>2 && isfield(M,'stationary')
-            [z0,diag0,fixedKernel,raw]=gdnmf_code_direction(M,c,D.H,idx,o.transport,pool);
-            if ~isempty(raw), memo.initialKernel=raw; end
-        else
-            [z0,diag0,fixedKernel]=gdnmf_code_direction(M,c,D.H,idx,o.transport,pool);
-        end
+        [z0,diag0,fixedKernel,memo]=initial_direction(M,c,D.H,idx,o.transport,pool,memo,nargout>2);
         [D,previewUsed]=preview_chains(M,c,D,z0,X,idx,Y,o);
     end
     if ~strcmp(o.branch,'shallow'), D.S=direction(M.S,D.S); end
@@ -421,6 +423,9 @@ for t=1:o.max_iter
         end
         if ~used && preview
             D.H=z0; diagnostics(t,:)=diag0;
+        elseif ~used && t==1 && ~predict && isfield(M,'stationary')
+            % The observed preview and response logits do not change c.E.
+            [D.H,diagnostics(t,:),fixedKernel,memo]=initial_direction(M,c,D.H,idx,policy,pool,memo,nargout>2);
         elseif ~used
             [D.H,diagnostics(t,:),fixedKernel]=gdnmf_code_direction(M,c,D.H,idx,policy,pool,fixedKernel);
         end
@@ -505,6 +510,20 @@ if nargout>1
         m.chain_loss=chainLoss(1:count); m.chain_steps=chainSteps(1:count);
     end
     if o.safeguard, m.encoder_loss=encoder(1:count); end
+end
+end
+
+function [z,stats,kernel,memo]=initial_direction(M,c,g,idx,policy,pool,memo,saveRaw)
+% Only the initial reconstruction residual is label-independent. Reuse
+% its unnormalized weights so the first product retains its rounding.
+% Never cache a chain pilot, response logits or a transported derivative.
+if isfield(memo,'initialKernel')
+    [z,stats,kernel]=gdnmf_code_direction(M,c,g,idx,policy,pool,[],memo.initialKernel);
+elseif saveRaw && isfield(M,'stationary')
+    [z,stats,kernel,raw]=gdnmf_code_direction(M,c,g,idx,policy,pool);
+    if ~isempty(raw), memo.initialKernel=raw; end
+else
+    [z,stats,kernel]=gdnmf_code_direction(M,c,g,idx,policy,pool);
 end
 end
 

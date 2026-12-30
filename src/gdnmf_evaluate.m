@@ -1,4 +1,4 @@
-function [scores, details, pred] = gdnmf_evaluate(H, y, K, repeats, seed, idx, cacheMB, fast, centers)
+function [scores, details, pred] = gdnmf_evaluate(H, y, K, repeats, seed, idx, cacheMB, fast, centers, centersOnly)
 %GDNMF_EVALUATE Cluster columns of the last-layer representation.
 % scores = [Hungarian ACC, arithmetic NMI, micro purity], averaged over
 % independent k-means++ starts. details.all and details.unlabeled each
@@ -13,6 +13,12 @@ function [scores, details, pred] = gdnmf_evaluate(H, y, K, repeats, seed, idx, c
 % Optional centers is K by repeats. Each column specifies distinct
 % observation indices. Reuse details.centers to compare representations
 % with identical column order. Omit it for ordinary independent seeding.
+% To draw starts without labels, Lloyd iterations or scoring, call
+% [~,d] = gdnmf_evaluate(H,[],K,repeats,seed,[],cacheMB,true,[],true).
+% Only d.centers is populated. Scores and predictions are empty.
+if nargin < 10 || isempty(centersOnly), centersOnly=false; end
+validateattributes(centersOnly, {'logical','numeric'}, {'scalar','real'});
+assert(centersOnly==0 || centersOnly==1, 'Expected a Boolean centersOnly flag.');
 if nargin < 9, centers=[]; end
 if nargin < 8 || isempty(fast), fast = true; end
 validateattributes(fast, {'logical','numeric'}, {'scalar','real'});
@@ -27,15 +33,20 @@ n = size(H,2);
 validateattributes(K, {'numeric'}, {'scalar','integer','>=',1,'<=',n});
 validateattributes(repeats, {'numeric'}, {'scalar','integer','positive','finite'});
 validateattributes(seed, {'numeric'}, {'scalar','integer','>=',0,'<=',2^32-1});
-validateattributes(y, {'numeric'}, {'vector','numel',n,'integer','>=',1,'<=',K});
-y = double(y(:));
+if centersOnly
+    assert(isempty(y) && isempty(idx) && isempty(centers), ...
+        'Use empty labels, mask and center IDs when drawing starts only.');
+else
+    validateattributes(y, {'numeric'}, {'vector','numel',n,'integer','>=',1,'<=',K});
+    y = double(y(:));
+end
 K = double(K);
 if ~isempty(centers)
     validateattributes(centers,{'numeric'},{'size',[K repeats],'integer','>=',1,'<=',n});
     assert(all(all(diff(sort(double(centers),1),1,1)>0)),'Repeated center within a start.');
     centers=double(centers);
 end
-unlabeled = true(n,1);
+if ~centersOnly, unlabeled = true(n,1); end
 if ~isempty(idx)
     if islogical(idx)
         assert(isvector(idx) && numel(idx)==n, 'A label mask needs n entries.');
@@ -57,7 +68,17 @@ gram = [];
 if isempty(centers) && K > 1 && K < n && ~issparse(X) && 8*n*n <= double(cacheMB)*2^20
     gram = X'*X;
 end
-pred = zeros(n,repeats);
+% Only seeding consumes random numbers. Skipping the rest of each
+% replicate therefore leaves the exact sequence of sample IDs unchanged.
+if centersOnly
+    scores=[]; pred=[];
+    details.centers=zeros(K,repeats);
+    for r=1:repeats
+        details.centers(:,r)=choose_centers(X,norm2,K,gram,fast)';
+    end
+    return
+end
+if nargout>2, pred = zeros(n,repeats); end
 details.all = zeros(repeats,3);
 details.unlabeled = nan(repeats,3);
 details.iterations = zeros(repeats,1);
@@ -70,7 +91,7 @@ for r = 1:repeats
     end
     details.centers(:,r)=first(:);
     [z, details.iterations(r)] = cluster_once(X,norm2,K,first,fast);
-    pred(:,r) = z;
+    if nargout>2, pred(:,r) = z; end
     details.all(r,:) = metrics(y, z, K, fast);
     if all(unlabeled)
         details.unlabeled(r,:) = details.all(r,:);
