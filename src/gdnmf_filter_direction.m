@@ -50,7 +50,8 @@ if local
     end
     index=zeros(1,n); index(ids)=1:numel(ids);
     if n==numel(ids)
-        B=Z'; A=delta;
+        if ~reuse, B=Z'; end
+        A=delta;
     else
         B=Z(:,ids)'; A=delta(:,ids);
     end

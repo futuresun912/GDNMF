@@ -6,29 +6,28 @@ MATLAB and GNU Octave code for **Generalized Discriminative Deep Non-Negative Ma
 
 ## Quick start
 
-From the project root, run `demo_gdnmf`. The example generates its own data and compares unsupervised and semi-supervised clustering.
+Run `demo_gdnmf` from the project root in MATLAB or GNU Octave. It generates a small dataset and fits both models without downloading anything.
 
-For your own data, use a nonnegative feature matrix `X` with **one sample per column** and a known number of classes `K`. For semi-supervised training supply the indices `J` and only their observed labels in `1:K`.
+For your own data, put one sample per column of a dense nonnegative matrix `X`. Supply the number of classes `K`. Semi-supervised training takes distinct column indices `J` and their corresponding observed labels in `1:K`.
 
 ~~~matlab
 setup_gdnmf
-o = gdnmf_v17_config(X,K);
+o = gdnmf_options(X,K);
 o.seed = 7;
-[H,model] = gdnmf_paper(X,[],[],K,o);             % Unsupervised
-[H,model] = gdnmf_paper(X,J,observedLabels,K,o);  % Semi-supervised
+a = gdnmf_pretrain(X,o);                             % Label-free start
+H0 = gdnmf_paper(X,[],[],K,o,a);                     % GDNMF
+[H,model] = gdnmf_paper(X,J,observedLabels,K,o,a);   % GD²NMF
 ~~~
 
-Cluster the columns of `H`. When full ground truth is available, call `gdnmf_evaluate(H,y,K,10,123,J)` for ACC, NMI and purity. The legacy `GDNMF.m` entry point remains available for older benchmarks.
+Cluster the columns of `H`. If you have ground truth for evaluation, `[scores,details] = gdnmf_evaluate(H,y,K,10,123,J)` returns ACC, NMI and purity averaged over ten starts. Use `mean(details.unlabeled,1)` for the remaining samples.
 
-## Choosing a solver
+## Which version should I use?
 
-- `gdnmf_v17_config(X,K)` provides the non-spectral reference.
-- `gdnmf_v18_config(X,K,'fast')` limits the first supervised preview to observed columns.
-- `gdnmf_v18_config(X,K,'joint')` also uses the changes proposed by both transforms to guide the shared representation.
+- **V19** · `gdnmf_options(X,K)` uses random nonnegative initialization and a short joint optimization. It balances the influence of labeled samples on wide inputs and retains V17 on tall inputs.
+- **V17** · `gdnmf_v17_config(X,K)` uses a second lookahead in the optimizer. See the [paired comparison and limitations](docs/validation.md) for the accuracy and runtime trade-off.
+- **Earlier versions** · [V18](https://github.com/futuresun912/GDNMF/tree/f1980d9b1aae0bffaa628ed81da453864a516dec) and [older experiments](experiments/archive) remain available. The legacy `GDNMF.m` benchmark expects full evaluation labels.
 
-These solvers preserve the reconstruction and observed-label losses in Eqs. (7) and (10). Initialization and numerical updates differ from the original implementation. See [validation and limitations](docs/validation.md) before interpreting the results.
-
-The implementation lives in [src](src). Earlier studies are in [experiments/archive](experiments/archive). If upgrading from a flat checkout, replace `addpath experiments` with `setup_gdnmf`. The [V17 snapshot](https://github.com/futuresun912/GDNMF/tree/ca242b27b945937d653f0a2b39a31eb3d404f1e9) preserves the previous paths.
+The solvers keep the reconstruction and observed-label objectives in Eqs. (7) and (10). The initialization and update rules differ from the original implementation. See [how the solver works](docs/method.md) and [how to reproduce the results](experiments/README.md).
 
 ## Citation
 

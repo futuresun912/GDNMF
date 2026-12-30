@@ -1,28 +1,32 @@
-# Training and model variants
+# Training and optimization
 
 [Quick start](../README.md) · [Validation](validation.md) · [Reproduction](../experiments/README.md)
 
-The [objective](../src/gdnmf_objective.m) combines a deep basis chain and a deep feature chain with a shared shallow reconstruction. The supervised term uses only observed columns. The final nonnegative representation H is the only input to k-means. Both V17 and V18 use the same [label-free pretraining](../src/gdnmf_pretrain.m). No spectral embedding or evaluation labels enter this stage.
+The [objective](../src/gdnmf_objective.m) combines a deep basis chain and a deep feature chain with a shallow reconstruction. GD²NMF also fits labels on observed columns. Only the final nonnegative code H enters k-means. The objective follows Eqs. (7) and (10) of the [paper](https://ijcai.org/proceedings/2023/0499.pdf). We changed the optimizer, initialization and stopping budget.
 
-## What changes in V18
+## V19
 
-1. **Observed-column preview.** A virtual step in H uses the supervised derivative at the observed samples. When multiple classes are present we center this direction across coordinates and samples. Only those columns change. For each chain, adding the difference between its new and old gradients on that slice to the original gradient gives the gradient at the virtual point. A block falls back to its original derivative if the proposed direction fails the alignment check. The probe differs from the V17 full-data predictor.
-2. **Feedback from the two sides.** Let E denote the reconstruction residual. The left view projects E onto the proposed feasible change in the innermost basis F. The right view projects the reconstruction derivative at the first right preactivation onto the change in its map R. Center and normalize each view by column after removing its row means. Each moving side adds six times the cosine similarity between observed and query columns to the transport logits. This empirical coefficient remains fixed across matrices and seeds. A frozen map has no proposed motion and supplies no view.
-3. **Shared update.** The logits mix observed derivatives before the original slope check and backtracking. The [solver](../src/gdnmf_paper.m) still requires the original loss to decrease or stay constant for both the candidate and the readout update. No temporary representation is evaluated. All supervised profiles use the same three-update budget.
+1. **Start without labels.** [Pretraining](../src/gdnmf_pretrain.m) uses random factors and the same two-layer initialization as V17. It uses no spectral embedding. Input shape, zero density and column energies determine the warm-up and scaling. The width rule uses the smallest grid value that gives at least K final coordinates. When no grid value suffices, V19 uses the largest available width and still fits K classes.
+2. **Preview both chains.** On inputs with at least as many samples as features, a [virtual step](../src/gdnmf_observed_preview.m) changes only the observed columns of H. Correcting both transform gradients on this slice avoids the second V17 lookahead. The probe is never scored. Tall inputs retain the V17 two-way predictor.
+3. **Balance observed derivatives.** For a wide or square input, [transfer](../src/gdnmf_balanced_transfer.m) compares the centered, unit-length columns of H and reconstruction residual E. The score for observed sample i and query j is `β cos(H_i,H_j) + 4 cos(E_i,E_j)`. We use β = 16 with the residual filter and 12 with the code filter. These empirical values stay fixed across all splits, shortened chains and freezes. For tall inputs the V17 transfer is unchanged.
+4. **Check the actual loss.** Each step forms a feasible proposal, checks its alignment with the gradient and backtracks on the original loss. The readout update has a separate descent check. The three-step budget is a practical choice. Monotonicity of accepted steps alone cannot establish convergence or better clustering.
 
-The [preview](../src/gdnmf_observed_preview.m) and [response](../src/gdnmf_response.m) are separate. `fast` uses the preview only, `coupled` uses the response only, and `joint` uses both. All three skip the second V17 lookahead. The preview correction is exact up to rounding for its own virtual point. This does not imply identical outputs between versions.
+For step 3, softmax over observed samples gives a matrix of weights with one column per query. Divide each row by its total mass, then normalize the columns again. This single pass limits the influence of frequently selected references. Multiply the centered observed gradients by these weights. No predicted labels or extra penalty enter the objective.
 
-## Cost and reuse
+V18 joint added logits derived from proposed changes to the two transforms. Freezing a transform also removed its extra logits. V19 uses the same similarity rule in all four freeze conditions. Once the factors move, their codes and residuals can still diverge. See the [V18 details](https://github.com/futuresun912/GDNMF/blob/f1980d9b1aae0bffaa628ed81da453864a516dec/docs/method.md).
 
-The first response is fixed during one fit. Store at most 2²² additional pairwise values. Above that threshold, retain the narrow views and calculate their inner products in blocks of 256 queries. Local residual filtering inherits V17's separate dense kernel limit of 4096 samples. Choose the fast variant to omit the new response cache. The cost also depends on how many backtracking trials the data require.
+## Memory and reuse
 
-For repeated masks with the same seed, feature matrix, column order, precision and pretraining options, reuse the label-free start. Each fit has its own readouts and supervision.
+The balanced step works on 256 queries at a time. It stores at most 2²² observed-to-query weights across passes, recomputing larger matrices blockwise. The separate local residual filter can retain a dense kernel for up to 4,096 samples. A mask batch may also hold the initial unnormalized weights. These limits apply to those buffers only.
 
 ~~~matlab
 setup_gdnmf
-o = gdnmf_v18_config(X,K,'fast');
+o = gdnmf_options(X,K);
+o.seed = 7;
 a = gdnmf_pretrain(X,o);
 [Hs,models] = gdnmf_paper(X,{[],J1,J2},{[],labels1,labels2},K,o,a);
 ~~~
 
-The [historical notes](HISTORY.md) describe earlier versions using their original paths. See the [archived checkout](https://github.com/futuresun912/GDNMF/tree/ca242b27b945937d653f0a2b39a31eb3d404f1e9) for their exact environments.
+A supplied cache fixes the start, including its pretraining seed. Rebuild it if the seed, pretraining settings, data, sample order or precision change. Each mask has independent readouts and derivatives. Within a batch, eligible fits reuse the initial residual weights before supervised motion. No memo survives the call.
+
+For a shared k-means start, use `[~,d] = gdnmf_evaluate(H0,[],K,10,123,[],0,true,[],true)`. This draws only center IDs. Pass `d.centers` as the ninth argument to the evaluator for each representation with the same sample order.
