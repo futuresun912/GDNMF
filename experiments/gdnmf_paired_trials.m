@@ -1,5 +1,5 @@
 function gdnmf_paired_trials(id,X,y,K,o,out,seeds,block,names)
-%GDNMF_PAIRED_TRIALS Shared V10–V18 evaluator, with one cache per seed.
+%GDNMF_PAIRED_TRIALS Shared V10–V19 evaluator, with one cache per seed.
 % Call through the version-specific suite to set the study protocol and RNG guard.
 % A cell array of blocks on the same options shares only the verified
 % pretraining cache by default. With o.reuse_full=true, the first
@@ -171,7 +171,7 @@ function shared=run_block(id,X,y,K,o,out,seed,block,names,a,pre,preCPU,total,J,T
             % Score the accepted fits directly, without replaying training.
             if strcmp(name,'semi')
                 startH=m.init;
-                [~,ref]=gdnmf_evaluate(startH,ones(size(y)),K,10,171000+seed,[],96);
+                [~,ref]=gdnmf_evaluate(startH,[],K,10,171000+seed,[],96,true,[],true);
             end
             assert(isequal(startH,m.init));
             [~,fixed]=gdnmf_evaluate(H,y,K,10,171000+seed,J,0,true,ref.centers);
