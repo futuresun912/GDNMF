@@ -1,5 +1,5 @@
 function gdnmf_paired_trials(id,X,y,K,o,out,seeds,block,names)
-%GDNMF_PAIRED_TRIALS Shared V10–V16 evaluator, with one cache per seed.
+%GDNMF_PAIRED_TRIALS Shared V10–V17 evaluator, with one cache per seed.
 % Call through the version-specific suite to set the study protocol and RNG guard.
 % A cell array of blocks on the same options shares only the verified
 % pretraining cache by default. With o.reuse_full=true, the first
@@ -8,7 +8,7 @@ function gdnmf_paired_trials(id,X,y,K,o,out,seeds,block,names)
 % codes within this seed. CSV rows charge shared work in full.
 if ~iscell(block), block={block}; names={names}; end
 assert(numel(names)==numel(block) && numel(unique(block))==numel(block));
-sync=ismember(block,{'sync','sync11','sync12','sync13','sync_parallel','sync_joint','sync_tangent','sync16'});
+sync=ismember(block,{'sync','sync11','sync12','sync13','sync_parallel','sync_joint','sync_tangent','sync16','sync17'});
 reuse=false;
 if isfield(o,'reuse_full')
     validateattributes(o.reuse_full,{'logical'},{'scalar'});

@@ -26,18 +26,20 @@ def comparable(rows, model, *, replay=False):
             for r in rows if r["model"] == model}
 
 
-def schedules(folder, fits, paths):
+def schedules(folder, fits, paths, *, profiles=PROFILES, seeds=None):
+    if seeds is None:
+        seeds = SEEDS
+    a, b = (regular for regular, _ in profiles.values())
     for d in SHAPES:
-        for i in SEEDS:
-            raw = {b: read(folder/f"{d}_{b}_{i}.csv") for b in BLOCKS}
-            a, b = PROFILES["v15"][0], PROFILES["v16"][0]
+        for i in seeds:
+            raw = {b: read(folder/f"{d}_{b}_{i}.csv") for pair in profiles.values() for b in pair}
             if (comparable(raw[a], "unsup") != comparable(raw[b], "unsup")
                     or paths[d, a, i, "unsup"] != paths[d, b, i, "unsup"]):
                 raise ValueError(f"Label-free regression in {d} {i}")
             for m in ("basis", "feature"):
                 if fits[d, a, i, m]["initial"] != fits[d, b, i, m]["initial"]:
                     raise ValueError(f"Different starting factors in {d} {i} {m}")
-            for label, (regular, sync) in PROFILES.items():
+            for label, (regular, sync) in profiles.items():
                 common = paths[d, sync, i, "semi"]
                 original = paths[d, regular, i, "semi"]
                 if (any(paths[d, sync, i, m] != common for m in FACTOR.split())
@@ -55,11 +57,13 @@ def schedules(folder, fits, paths):
                            common_length=sum(common))
 
 
-def architecture(fits):
-    for label, (b, _) in PROFILES.items():
+def architecture(fits, *, profiles=PROFILES, seeds=None):
+    if seeds is None:
+        seeds = SEEDS
+    for label, (b, _) in profiles.items():
         for d in SHAPES:
             for k in METRICS:
-                data = [[fits[d, b, i, m][k] for i in SEEDS] for m in ("semi", "basis", "feature")]
+                data = [[fits[d, b, i, m][k] for i in seeds] for m in ("semi", "basis", "feature")]
                 a, x, y = map(mean, data)
                 yield dict(profile=label, dataset=d, metric=k, full=a, basis=x, feature=y,
                            margin=a-max(x, y), above_both=int(a > max(x, y)+1e-12),
@@ -67,13 +71,17 @@ def architecture(fits):
                            wins=sum(u > max(v, w)+1e-12 for u, v, w in zip(*data)))
 
 
-def contrasts(fits):
-    pairs = [("v15", "full16", "ref15", "semi"),
-             ("unsup", "full16", "full16", "unsup"),
-             ("sync15", "sync16", "sync", "semi")]
+def contrasts(fits, *, profiles=PROFILES, seeds=None):
+    if seeds is None:
+        seeds = SEEDS
+    old, new = profiles
+    prev, ref_sync = profiles[old]
+    curr, sync = profiles[new]
+    pairs = [(old, curr, prev, "semi"), ("unsup", curr, curr, "unsup"),
+             ("sync"+old[1:], sync, ref_sync, "semi")]
     for ref, b, r, m in pairs:
         for d in (*SHAPES, "all"):
-            keys = [(x, i) for x in SHAPES if x == d or d == "all" for i in SEEDS]
+            keys = [(x, i) for x in SHAPES if x == d or d == "all" for i in seeds]
             for k in SCORES:
                 full = [fits[x, b, i, "semi"][k] for x, i in keys]
                 base = [fits[x, r, i, m][k] for x, i in keys]
@@ -83,43 +91,48 @@ def contrasts(fits):
                            wins=sum(x > 1e-12 for x in delta), ties=sum(abs(x) <= 1e-12 for x in delta))
 
 
-def costs(fits):
+def costs(fits, *, profiles=PROFILES, seeds=None):
+    if seeds is None:
+        seeds = SEEDS
+    old, new = profiles
     # Times are charged per fit, including shared work. Pair by dataset/seed.
     for d in SHAPES:
-        for i in SEEDS:
+        for i in seeds:
             result = dict(dataset=d, seed=i)
             for unit, pre, fit in [("cpu", "pre_cpu", "fit_cpu"), ("wall", "pre_s", "fit_s")]:
-                for profile, (b, _) in PROFILES.items():
+                for profile, (b, _) in profiles.items():
                     row = fits[d, b, i, "semi"]
                     result[profile+"_"+unit] = float(row[pre])+float(row[fit])
                     if result[profile+"_"+unit] <= 0:
                         raise ValueError(f"Nonpositive {unit} time for {profile} {d} {i}")
-                result["speed_"+unit] = result["v15_"+unit]/result["v16_"+unit]
+                result["speed_"+unit] = result[old+"_"+unit]/result[new+"_"+unit]
             yield result
 
 
-def intervals(fits, resamples=5000):
+def intervals(fits, resamples=5000, *, profiles=PROFILES, seeds=None):
     """Resample paired training seeds within each fixed dataset.
 
     Only measures initialization and split variability on the five observed
     matrices. K-means replicates are never treated as independent samples.
     """
+    if seeds is None:
+        seeds = SEEDS
+    prev, curr = (regular for regular, _ in profiles.values())
     rng = Random(160601)
     for k in SCORES:
         differences = []
         for d in SHAPES:
-            differences.append([fits[d, "full16", i, "semi"][k] -
-                                fits[d, "ref15", i, "semi"][k] for i in SEEDS])
-        n = len(SEEDS)*len(SHAPES)
-        values = sorted(sum(rng.choice(group) for group in differences for _ in SEEDS)/n
+            differences.append([fits[d, curr, i, "semi"][k] -
+                                fits[d, prev, i, "semi"][k] for i in seeds])
+        n = len(seeds)*len(SHAPES)
+        values = sorted(sum(rng.choice(group) for group in differences for _ in seeds)/n
                         for _ in range(resamples))
         yield dict(metric=k, delta=mean(map(mean, differences)), low=values[resamples//40],
                    high=values[-1-resamples//40], resamples=resamples)
 
 
-def component_tables(folder):
-    labels = ("v15", "chain", "filter", "parallel", "joint")
-    seeds = (621, 622)
+def component_tables(folder, *, labels=("v15", "chain", "filter", "parallel", "joint"),
+                     seeds=(621, 622)):
     fits, _ = load(folder, SHAPES, seeds, {"part_"+name: "semi" for name in labels})
     rows = []
 
@@ -130,7 +143,7 @@ def component_tables(folder):
         keys = [(x, i) for x in SHAPES if x == d or d == "all" for i in seeds]
         for name in labels:
             group = [fits[x, "part_"+name, i, "semi"] for x, i in keys]
-            ref = [fits[x, "part_v15", i, "semi"] for x, i in keys]
+            ref = [fits[x, "part_"+labels[0], i, "semi"] for x, i in keys]
             rows.append(dict(dataset=d, profile=name, trials=len(keys),
                              **{k: mean(r[k] for r in group) for k in SCORES},
                              wins=sum(r["acc"] > t["acc"]+1e-12 for r, t in zip(group, ref)),
@@ -138,12 +151,15 @@ def component_tables(folder):
     return dict(component_fits=list(fits.values()), components=rows)
 
 
-def cross_tables(folder, fits):
+def cross_tables(folder, fits, *, profiles=PROFILES, seeds=None):
+    if seeds is None:
+        seeds = SEEDS
+    reference = next(iter(profiles.values()))[0]
     ceilings = {"Y": .1, "O": .2}
-    inventory(folder, {f"{d}_{i}.csv" for d in ceilings for i in SEEDS})
+    inventory(folder, {f"{d}_{i}.csv" for d in ceilings for i in seeds})
     rows, summary = [], []
     for d, ceiling in ceilings.items():
-        for i in SEEDS:
+        for i in seeds:
             raw = read(folder/f"{d}_{i}.csv")
             if len(raw) != 80:
                 raise ValueError(f"Expected eight fits and ten starts each for {d} {i}")
@@ -151,7 +167,7 @@ def cross_tables(folder, fits):
             if len(schedule) != 1 or any(not 0 < s <= ceiling for s in next(iter(schedule))):
                 raise ValueError(f"Mismatched cross-version path for {d} {i}")
             initial = float(raw[0]["initial"])
-            if not isclose(initial, float(fits[d, "ref15", i, "semi"]["initial"])):
+            if not isclose(initial, float(fits[d, reference, i, "semi"]["initial"])):
                 raise ValueError(f"Initial loss changed in {d} {i}")
             by = defaultdict(list)
             for r in raw:
@@ -159,7 +175,7 @@ def cross_tables(folder, fits):
                         or not 0 <= float(r["loss"]) <= initial):
                     raise ValueError(f"Invalid cross-version fit for {d} {i}")
                 by[r["profile"], r["model"]].append(r)
-            for profile in PROFILES:
+            for profile in profiles:
                 for model in FACTOR.split():
                     group = by[profile, model]
                     values = starts(group)
@@ -167,7 +183,7 @@ def cross_tables(folder, fits):
                                      initial=initial, loss=float(group[0]["loss"]),
                                      **{k: group[0][k] for k in ("step1", "step2", "step3")},
                                      **dict(zip(SCORES, map(mean, zip(*values))))))
-        for name in PROFILES:
+        for name in profiles:
             for k in SCORES + ("loss_reduction",):
                 full, right, left, neither = [
                     [1-r["loss"]/r["initial"] if k == "loss_reduction" else r[k] for r in rows

@@ -23,6 +23,10 @@ end
 X=rand(24,900); y=randi(48,900,1);
 check_equal(X,y,48,47,1:90,64);
 check_equal(X,y,48,48,[],0);
+bad=ones(48,2);
+failed=false;
+try, gdnmf_evaluate(X,y,48,2,9,[],0,true,bad); catch, failed=true; end
+assert(failed);
 fprintf('Evaluation tests passed for dense, sparse, tied and missing-class cases.\n');
 end
 
@@ -30,5 +34,7 @@ function check_equal(X,y,K,t,idx,mb)
 state=rng;
 [a,r,z]=gdnmf_evaluate(X,y,K,2,17000+t,idx,mb,false);
 [b,s,w]=gdnmf_evaluate(X,y,K,2,17000+t,idx,mb);
+[c,t,v]=gdnmf_evaluate(X,y,K,2,91000+t,idx,0,true,r.centers);
+assert(isequaln(c,b) && isequaln(t,r) && isequal(v,z));
 assert(isequaln(a,b) && isequaln(r,s) && isequal(z,w) && isequal(rng,state));
 end
